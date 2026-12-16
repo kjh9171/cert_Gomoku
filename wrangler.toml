@@ -14,11 +14,15 @@ run_worker_first = ["/api/*"]
 # so the deployed Worker URL does not need to be listed here.
 ALLOWED_ORIGIN = "https://gomoku-victory-pass.example.workers.dev"
 # "sandbox" or "live". Use sandbox until the full payment flow is verified.
-PAYPAL_ENV = "sandbox"
+PAYPAL_ENV = "live"
+# Not a credential: used to scope webhook signature verification.
+PAYPAL_WEBHOOK_ID = "18J19206H5902554V"
+# Reserved for a future monthly subscription product. The current Victory Pass
+# checkout is a one-time $1 payment (Orders v2) and does not read this value.
+PAYPAL_PLAN_BASIC_MONTHLY = "P-1NV01012UG3545259NMRLFRY"
 
 # Real namespace IDs are required for deployment. Run:
 #   npx wrangler login && node scripts/setup-kv.mjs
-# The zero IDs below are placeholders used by local development only.
 [[kv_namespaces]]
 binding = "PASS_KV"
 id = "5508d41785d44033abac6f4351282e58"
@@ -33,4 +37,3 @@ id = "cf4e7771763848f0ac202978c26d68f4"
 #   npx wrangler secret put JWT_SECRET
 #   npx wrangler secret put PAYPAL_CLIENT_ID
 #   npx wrangler secret put PAYPAL_CLIENT_SECRET
-#   npx wrangler secret put PAYPAL_WEBHOOK_ID   # optional, enables PayPal webhooks

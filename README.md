@@ -147,8 +147,9 @@ Checkout 성공 URL은 서버가 요청 출처 기준으로 생성합니다
 (`?paypal_return=1&token=<orderId>`) → `/api/paypal/capture`에서 금액·통화·상태를 재검증한 뒤 패스 발급.
 
 **요금제 ID(`P-...`)에 대해:** PayPal의 `P-...` ID는 구독(Billing Plan)용입니다. 현재 상품은
-"$1 = 3판" 1회 결제이므로 Orders v2를 사용하며 요금제 ID는 사용하지 않습니다. 정기 구독 모델을
-원한다면 Subscriptions API로 별도 설계해야 합니다.
+"$1 = 3판" 1회 결제이므로 Orders v2를 사용하며 요금제 ID는 사용하지 않습니다.
+`wrangler.toml`의 `PAYPAL_PLAN_BASIC_MONTHLY`는 향후 월 구독 상품을 위한 예약 값일 뿐입니다.
+정기 구독 모델을 원한다면 Subscriptions API와 패스 갱신 정책을 별도로 설계해야 합니다.
 
 ### 배포
 
