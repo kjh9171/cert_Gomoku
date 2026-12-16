@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0f172a" />
+    <meta
+      name="description"
+      content="15x15 오목. $1 승리 패스로 AI 핸디캡, 황금 수 힌트, 무제한 무르기를 이용하세요."
+    />
+    <title>GOMOKU PRO — Victory Pass Edition</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='14' fill='%230b1220'/%3E%3Ccircle cx='16' cy='16' r='10' fill='%23f5b942'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="stone-badge" aria-hidden="true"></span>
+          <h1>GOMOKU <span>15×15</span></h1>
+        </div>
+        <div id="passBadge" class="pass-badge" role="status">일반 AI 모드</div>
+      </header>
+
+      <main class="stage">
+        <section class="board-wrap" aria-label="오목판">
+          <div class="board-frame">
+            <canvas
+              id="boardCanvas"
+              width="720"
+              height="720"
+              tabindex="0"
+              role="application"
+              aria-label="15x15 오목판. 방향키로 위치를 이동하고 Enter 또는 Space로 착수합니다."
+            ></canvas>
+          </div>
+          <div id="statusBanner" class="status-banner" role="status" aria-live="polite">
+            흑돌(당신) 차례입니다
+          </div>
+          <p class="rule-note">
+            흑돌이 먼저 둡니다 · 가로·세로·대각선 5목 이상이면 승리 (장목 포함)
+          </p>
+        </section>
+
+        <aside class="control-panel">
+          <section class="card monetize-card">
+            <div class="card-tag">VICTORY PASS · $1.00</div>
+            <h2>3판 동안 승률을 끌어올리세요</h2>
+            <ul class="perks">
+              <li>AI 결정적 방어 하향 (핸디캡 모드)</li>
+              <li>최적 공격 좌표 <strong>황금 수</strong> 실시간 표시</li>
+              <li>무르기(Undo) 무제한</li>
+            </ul>
+            <button id="buyPassBtn" class="btn-gold" type="button">
+              🏆 $1.00 승리 패스 구매
+            </button>
+            <p id="passCounterText" class="sub-note">보유 패스: 없음</p>
+            <p class="payment-note">Stripe Checkout으로 안전하게 결제됩니다.</p>
+          </section>
+
+          <section class="card actions-card">
+            <label class="toggle-row" for="hintToggle">
+              <span>💡 황금 수 힌트 표시</span>
+              <input type="checkbox" id="hintToggle" checked />
+            </label>
+            <div class="btn-group">
+              <button id="undoBtn" class="btn-secondary" type="button">
+                ↩ 무르기 (<span id="undoLeft">1</span>)
+              </button>
+              <button id="resetBtn" class="btn-secondary" type="button">↻ 새 게임</button>
+            </div>
+          </section>
+
+          <section class="card legend-card">
+            <h3>패스 상태</h3>
+            <dl class="legend">
+              <div><dt>일반 AI</dt><dd>강한 방어 · 힌트 없음 · 무르기 1회</dd></div>
+              <div><dt>승리 패스</dt><dd>핸디캡 AI · 황금 힌트 · 무르기 무제한</dd></div>
+            </dl>
+          </section>
+        </aside>
+      </main>
+
+      <footer class="footer">
+        <span>GOMOKU PRO</span>
+        <span>Server-side AI · Cloudflare Workers · Stripe</span>
+      </footer>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

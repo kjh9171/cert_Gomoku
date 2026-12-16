@@ -1,0 +1,31 @@
+name = "gomoku-victory-pass"
+main = "src/worker/index.ts"
+compatibility_date = "2026-01-01"
+
+# Cloudflare Workers Static Assets: public/ is served by the edge, /api/* runs the Worker.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*"]
+
+[vars]
+# Production origin allowed by CORS. Replace with your deployed Workers/Pages origin.
+# localhost origins are additionally accepted only when the request itself is local (dev).
+ALLOWED_ORIGIN = "https://gomoku-victory-pass.example.workers.dev"
+
+# Create with: npx wrangler kv namespace create PASS_KV
+# The zero IDs below are placeholders used by local development only.
+[[kv_namespaces]]
+binding = "PASS_KV"
+id = "00000000000000000000000000000001"
+
+# Create with: npx wrangler kv namespace create USED_EVENTS_KV
+[[kv_namespaces]]
+binding = "USED_EVENTS_KV"
+id = "00000000000000000000000000000002"
+
+# Secrets (never put these in this file):
+#   npx wrangler secret put STRIPE_SECRET_KEY
+#   npx wrangler secret put STRIPE_WEBHOOK_SECRET
+#   npx wrangler secret put JWT_SECRET
