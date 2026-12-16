@@ -17,9 +17,6 @@ ALLOWED_ORIGIN = "https://gomoku-victory-pass.example.workers.dev"
 PAYPAL_ENV = "live"
 # Not a credential: used to scope webhook signature verification.
 PAYPAL_WEBHOOK_ID = "18J19206H5902554V"
-# Reserved for a future monthly subscription product. The current Victory Pass
-# checkout is a one-time $1 payment (Orders v2) and does not read this value.
-PAYPAL_PLAN_BASIC_MONTHLY = "P-1NV01012UG3545259NMRLFRY"
 
 # Real namespace IDs are required for deployment. Run:
 #   npx wrangler login && node scripts/setup-kv.mjs
