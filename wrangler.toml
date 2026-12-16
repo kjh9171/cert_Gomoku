@@ -19,11 +19,11 @@ ALLOWED_ORIGIN = "https://gomoku-victory-pass.example.workers.dev"
 # The zero IDs below are placeholders used by local development only.
 [[kv_namespaces]]
 binding = "PASS_KV"
-id = "00000000000000000000000000000001"
+id = "5508d41785d44033abac6f4351282e58"
 
 [[kv_namespaces]]
 binding = "USED_EVENTS_KV"
-id = "00000000000000000000000000000002"
+id = "cf4e7771763848f0ac202978c26d68f4"
 
 # Secrets (never put these in this file):
 #   npx wrangler secret put STRIPE_SECRET_KEY
