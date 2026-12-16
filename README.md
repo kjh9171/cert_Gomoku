@@ -64,13 +64,23 @@ npx wrangler deploy --dry-run   # 번들/바인딩/에셋 검증
 
 ### KV 네임스페이스
 
+Cloudflare 계정에 KV 네임스페이스를 만들고 ID를 `wrangler.toml`에 기록합니다.
+
 ```bash
-npx wrangler kv namespace create PASS_KV
-npx wrangler kv namespace create USED_EVENTS_KV
+npx wrangler login
+node scripts/setup-kv.mjs
 ```
 
-출력된 `id`를 `wrangler.toml`의 placeholder( `000...001`, `000...002` )와 교체합니다.
-`wrangler dev`는 로컬 KV를 사용하므로 placeholder로도 동작합니다.
+`setup-kv.mjs`는 `cert-gomoku-pass-kv`, `cert-gomoku-used-events-kv` 네임스페이스를
+생성하거나 기존 것을 재사용한 뒤 `wrangler.toml`의 placeholder ID를 교체합니다.
+이미 대시보드에서 만든 ID가 있다면 직접 전달할 수도 있습니다.
+
+```bash
+node scripts/setup-kv.mjs --pass-id <32-hex-id> --events-id <32-hex-id>
+```
+
+`wrangler dev`는 로컬 KV를 사용하므로 로컬 개발만 할 때는 placeholder로도 동작합니다.
+하지만 `wrangler deploy`는 실제 네임스페이스를 요구합니다.
 
 ### 시크릿
 
@@ -84,8 +94,14 @@ npx wrangler secret put JWT_SECRET            # 32바이트 이상 랜덤 문자
 
 ### CORS 도메인
 
-`wrangler.toml`의 `ALLOWED_ORIGIN`을 실제 배포 도메인으로 변경합니다.
-(예: `https://gomoku.example.com`)
+`ALLOWED_ORIGIN`은 **교차 출처** API 클라이언트를 위한 허용 목록입니다.
+같은 출처(Worker 자체 도메인)와 로컬 개발(localhost) 요청은 항상 허용되므로,
+별도 설정 없이도 배포된 페이지에서 API를 호출할 수 있습니다.
+
+```toml
+[vars]
+ALLOWED_ORIGIN = "https://your-custom-domain.example"
+```
 
 로컬 개발 시에는 요청 자체가 `localhost`/`127.0.0.1`일 때만 로컬 Origin을 허용합니다.
 
@@ -107,6 +123,15 @@ npm run typecheck
 npm test
 npm run deploy
 ```
+
+Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-gomoku`와 일치해야 합니다
+(`wrangler.toml`에 반영되어 있음).
+
+#### 빌드 실패: `KV namespace '...' not found`
+
+`wrangler.toml`에 placeholder ID가 남아 있거나, ID가 다른 계정의 네임스페이스를 가리킬 때
+발생합니다. `npx wrangler login` 후 `node scripts/setup-kv.mjs`를 실행하고 변경된
+`wrangler.toml`을 커밋·푸시한 뒤 다시 배포하세요.
 
 ---
 

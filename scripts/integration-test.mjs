@@ -277,6 +277,12 @@ let token = "";
   assert.equal(local.status, 200);
   assert.equal(local.headers.get("access-control-allow-origin"), "http://localhost:8787");
 
+  const sameOrigin = await fetch(`${BASE_URL}/api/pass/status`, {
+    headers: { Origin: BASE_URL },
+  });
+  assert.equal(sameOrigin.status, 200);
+  assert.equal(sameOrigin.headers.get("access-control-allow-origin"), BASE_URL);
+
   const preflight = await fetch(`${BASE_URL}/api/move`, {
     method: "OPTIONS",
     headers: {
@@ -287,7 +293,7 @@ let token = "";
   });
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get("access-control-allow-origin"), "http://localhost:8787");
-  pass("strict CORS: evil origin 403, localhost allowed, preflight 204");
+  pass("strict CORS: evil origin 403, localhost/same-origin allowed, preflight 204");
 }
 
 console.log(`\n${results.length} integration checks passed`);

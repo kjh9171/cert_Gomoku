@@ -125,20 +125,33 @@ function isLocalOrigin(origin: string): boolean {
   }
 }
 
+function normalizeOrigin(value: string): string | null {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Strict CORS: only ALLOWED_ORIGIN may read API responses. localhost is
- * tolerated only when the request itself targets a local hostname (dev).
+ * Strict CORS: ALLOWED_ORIGIN and the Worker's own origin may read API
+ * responses. The same-origin exception is required because browsers send an
+ * Origin header on same-origin POST requests, and workers.dev/custom domains
+ * are not known until deploy time. localhost is tolerated only when the
+ * request itself targets a local hostname (dev).
  */
 function resolveCors(request: Request, env: Env, url: URL): CorsResult {
-  const configured = env.ALLOWED_ORIGIN.trim();
-  const allowedOrigin = configured.length > 0 ? configured : url.origin;
+  const configured = normalizeOrigin(env.ALLOWED_ORIGIN.trim());
+  const allowedOrigin = configured ?? url.origin;
   const requestOrigin = request.headers.get("Origin");
 
   if (!requestOrigin) {
     // Non-browser clients (Stripe webhooks, curl) do not send Origin.
     return { origin: allowedOrigin, allowed: true };
   }
-  if (requestOrigin === allowedOrigin) {
+  if (requestOrigin === allowedOrigin || requestOrigin === url.origin) {
     return { origin: requestOrigin, allowed: true };
   }
   if (isLocalHostname(url.hostname) && isLocalOrigin(requestOrigin)) {
@@ -339,16 +352,9 @@ async function endCoveredGame(pass: ResolvedPass, record: PassRecord, env: Env):
 // Endpoint handlers
 // ---------------------------------------------------------------------------
 
-function getPublicOrigin(env: Env, url: URL): string {
-  const configured = env.ALLOWED_ORIGIN.trim();
-  if (configured.length > 0 && !isLocalHostname(url.hostname)) {
-    try {
-      const parsed = new URL(configured);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") return parsed.origin;
-    } catch {
-      // Fall back to the request origin below.
-    }
-  }
+function getPublicOrigin(url: URL): string {
+  // Always return to the origin the checkout was initiated from. A stale or
+  // placeholder ALLOWED_ORIGIN must never redirect a paying user elsewhere.
   return url.origin;
 }
 
@@ -356,7 +362,7 @@ async function handleCheckout(env: Env, url: URL, origin: string | null): Promis
   try {
     const session = await createStripeCheckoutSession(
       env.STRIPE_SECRET_KEY,
-      getPublicOrigin(env, url),
+      getPublicOrigin(url),
     );
     const body: CheckoutResponse = { url: session.url, sessionId: session.id };
     return jsonResponse(body, 200, origin);
