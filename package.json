@@ -2,7 +2,7 @@
   "name": "gomoku-victory-pass",
   "version": "1.0.0",
   "private": true,
-  "description": "15x15 Gomoku with a $1 Stripe Victory Pass, served by a Cloudflare Worker.",
+  "description": "15x15 Gomoku with a $1 PayPal Victory Pass, served by a Cloudflare Worker.",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",

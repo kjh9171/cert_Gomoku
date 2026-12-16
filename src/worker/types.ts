@@ -20,7 +20,7 @@ export interface Coordinate {
 export interface PassRecord {
   /** Number of fully unused games left. Decremented when a pass game starts. */
   remainingGames: number;
-  /** Stripe Checkout Session ID or PayPal Order ID that funded this pass. */
+  /** PayPal Order ID that funded this pass (legacy Stripe session IDs are also read). */
   paymentReference: string;
   /** Unix seconds. */
   expiresAt: number;
@@ -34,7 +34,7 @@ export interface PassRecord {
 
 /** Claims inside the HMAC-SHA256 pass JWT. */
 export interface JwtPassPayload {
-  /** Opaque pass id, such as `pass_<stripe session id>` or `pass_pp_<order id>`. */
+  /** Opaque pass id, currently `pass_pp_<paypal order id>`. */
   passId: string;
   /** Issued at, Unix seconds. */
   iat: number;
@@ -77,15 +77,6 @@ export interface GameStartResponse {
   remainingGames: number;
 }
 
-export interface CheckoutResponse {
-  url: string;
-  sessionId: string;
-}
-
-export interface ExchangeRequest {
-  sessionId: string;
-}
-
 export interface ExchangeResponse {
   token: string;
   remainingGames: number;
@@ -106,33 +97,11 @@ export interface ErrorResponse {
   error: string;
 }
 
-/** Minimal Stripe Checkout Session shape used by this app. */
-export interface StripeCheckoutSession {
-  id: string;
-  object: string;
-  mode: string | null;
-  payment_status: string;
-  status: string | null;
-  amount_total: number | null;
-  currency: string | null;
-  metadata: Record<string, string> | null;
-}
-
-export interface StripeEvent {
-  id: string;
-  type: string;
-  data: {
-    object: StripeCheckoutSession;
-  };
-}
-
 /** Bindings and configuration available to the Worker. */
 export interface Env {
   ASSETS: Fetcher;
   PASS_KV: KVNamespace;
   USED_EVENTS_KV: KVNamespace;
-  STRIPE_SECRET_KEY: string;
-  STRIPE_WEBHOOK_SECRET: string;
   JWT_SECRET: string;
   ALLOWED_ORIGIN: string;
   PAYPAL_CLIENT_ID: string;

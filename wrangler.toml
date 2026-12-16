@@ -29,8 +29,6 @@ binding = "USED_EVENTS_KV"
 id = "cf4e7771763848f0ac202978c26d68f4"
 
 # Secrets (never put these in this file):
-#   npx wrangler secret put STRIPE_SECRET_KEY
-#   npx wrangler secret put STRIPE_WEBHOOK_SECRET
 #   npx wrangler secret put JWT_SECRET
 #   npx wrangler secret put PAYPAL_CLIENT_ID
 #   npx wrangler secret put PAYPAL_CLIENT_SECRET

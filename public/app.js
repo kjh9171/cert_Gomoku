@@ -27,7 +27,6 @@ const hintToggle = document.getElementById("hintToggle");
 const undoLeftEl = document.getElementById("undoLeft");
 const undoBtn = document.getElementById("undoBtn");
 const resetBtn = document.getElementById("resetBtn");
-const buyPassBtn = document.getElementById("buyPassBtn");
 const buyPaypalBtn = document.getElementById("buyPaypalBtn");
 const toast = document.getElementById("toast");
 
@@ -39,7 +38,6 @@ if (
   !undoLeftEl ||
   !undoBtn ||
   !resetBtn ||
-  !buyPassBtn ||
   !buyPaypalBtn ||
   !toast
 ) {
@@ -615,32 +613,6 @@ async function resetGame() {
   }
 }
 
-async function buyPass() {
-  if (buyPassBtn.disabled) return;
-  const original = buyPassBtn.textContent;
-  buyPassBtn.disabled = true;
-  buyPassBtn.textContent = "Stripe 결제창으로 이동 중…";
-  try {
-    const response = await fetch("/api/checkout", { method: "POST" });
-    let data = null;
-    try {
-      data = await response.json();
-    } catch {
-      data = null;
-    }
-    if (!response.ok || !data || typeof data.url !== "string") {
-      const message =
-        data && typeof data.error === "string" ? data.error : "결제 세션을 생성하지 못했습니다.";
-      throw new Error(message);
-    }
-    window.location.assign(data.url);
-  } catch (error) {
-    showToast(error instanceof Error ? error.message : "결제를 시작하지 못했습니다.", true);
-    buyPassBtn.disabled = false;
-    buyPassBtn.textContent = original;
-  }
-}
-
 async function buyWithPayPal() {
   if (buyPaypalBtn.disabled) return;
   const original = buyPaypalBtn.textContent;
@@ -682,9 +654,6 @@ undoBtn.addEventListener("click", undoMove);
 resetBtn.addEventListener("click", () => {
   void resetGame();
 });
-buyPassBtn.addEventListener("click", () => {
-  void buyPass();
-});
 buyPaypalBtn.addEventListener("click", () => {
   void buyWithPayPal();
 });
@@ -705,25 +674,11 @@ window.addEventListener(
 // ---------------------------------------------------------------------------
 async function initSession() {
   const params = new URLSearchParams(window.location.search);
-  const stripeSessionId = params.get("session_id");
-  const stripeCanceled = params.get("canceled");
   const paypalReturn = params.get("paypal_return");
   const paypalOrderId = params.get("token");
   const paypalCanceled = params.get("paypal_canceled");
 
-  if (stripeSessionId) {
-    setStatus("결제 승인 확인 중…");
-    try {
-      const data = await postJson("/api/session/exchange", { sessionId: stripeSessionId }, false);
-      if (await applyPassToken(data)) {
-        setStatus("🏆 승리 패스 활성화 완료! 첫 수를 두세요.");
-      }
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "결제 확인에 실패했습니다.", true);
-      setStatus("결제를 확인하지 못했습니다. 다시 시도해 주세요.");
-    }
-    window.history.replaceState({}, "", "/");
-  } else if (paypalReturn && paypalOrderId) {
+  if (paypalReturn && paypalOrderId) {
     setStatus("PayPal 결제 확인 중…");
     try {
       const data = await postJson("/api/paypal/capture", { orderId: paypalOrderId }, false);
@@ -734,9 +689,6 @@ async function initSession() {
       showToast(error instanceof Error ? error.message : "PayPal 결제 확인에 실패했습니다.", true);
       setStatus("PayPal 결제를 확인하지 못했습니다. 다시 시도해 주세요.");
     }
-    window.history.replaceState({}, "", "/");
-  } else if (stripeCanceled) {
-    showToast("결제가 취소되었습니다.");
     window.history.replaceState({}, "", "/");
   } else if (paypalCanceled) {
     showToast("PayPal 결제가 취소되었습니다.");

@@ -1,6 +1,6 @@
 /**
  * Dependency-free JWT (HS256) helpers built on the Web Crypto API.
- * Used for short-lived Victory Pass tokens; nothing here touches Stripe.
+ * Used for short-lived Victory Pass tokens; no payment provider logic here.
  */
 import type { JwtPassPayload } from "./types";
 

@@ -23,15 +23,7 @@ import {
   verifyPayPalWebhookSignature,
 } from "./paypal";
 import type { PayPalCapture, PayPalConfig } from "./paypal";
-import {
-  createStripeCheckoutSession,
-  isPaidVictoryPassSession,
-  parseStripeCheckoutSession,
-  retrieveStripeSession,
-  verifyStripeWebhookSignature,
-} from "./stripe";
 import type {
-  CheckoutResponse,
   Env,
   ErrorResponse,
   ExchangeResponse,
@@ -48,7 +40,6 @@ const EVENT_TTL_SECONDS = 60 * 60 * 24 * 7;
 const GAMES_PER_PASS = 3;
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_WEBHOOK_BYTES = 256 * 1024;
-const SESSION_ID_PATTERN = /^cs_[A-Za-z0-9_]{10,200}$/;
 const PAYPAL_ORDER_ID_PATTERN = /^[A-Z0-9]{8,40}$/i;
 const PAYPAL_ORDER_PREFIX = "pp_order:";
 const PAYPAL_ORDER_TTL_SECONDS = 60 * 60 * 2;
@@ -169,7 +160,7 @@ function resolveCors(request: Request, env: Env, url: URL): CorsResult {
   const requestOrigin = request.headers.get("Origin");
 
   if (!requestOrigin) {
-    // Non-browser clients (Stripe webhooks, curl) do not send Origin.
+    // Non-browser clients (PayPal webhooks, curl) do not send Origin.
     return { origin: allowedOrigin, allowed: true };
   }
   if (requestOrigin === allowedOrigin || requestOrigin === url.origin) {
@@ -260,7 +251,7 @@ function parsePassRecord(raw: string): PassRecord | null {
   ) {
     return null;
   }
-  // `stripeSessionId` is the legacy field name; accept it for existing records.
+  // `stripeSessionId` is the legacy field name from the Stripe-only version; accept it for existing records.
   const reference =
     typeof paymentReference === "string"
       ? paymentReference
@@ -297,7 +288,7 @@ function createPassRecord(paymentReference: string, now = nowSeconds()): PassRec
 
 /**
  * Intentionally no expirationTtl: an expired record must stay visible so a
- * paid Stripe session cannot be exchanged for a fresh pass after expiry.
+ * paid checkout cannot be exchanged for a fresh pass after expiry.
  * Expiry is enforced from PassRecord.expiresAt.
  */
 async function writePass(passId: string, record: PassRecord, env: Env): Promise<void> {
@@ -400,144 +391,6 @@ async function endCoveredGame(pass: ResolvedPass, record: PassRecord, env: Env):
 // ---------------------------------------------------------------------------
 // Endpoint handlers
 // ---------------------------------------------------------------------------
-
-function getPublicOrigin(url: URL): string {
-  // Always return to the origin the checkout was initiated from. A stale or
-  // placeholder ALLOWED_ORIGIN must never redirect a paying user elsewhere.
-  return url.origin;
-}
-
-async function handleCheckout(env: Env, url: URL, origin: string | null): Promise<Response> {
-  try {
-    const session = await createStripeCheckoutSession(
-      env.STRIPE_SECRET_KEY,
-      getPublicOrigin(url),
-    );
-    const body: CheckoutResponse = { url: session.url, sessionId: session.id };
-    return jsonResponse(body, 200, origin);
-  } catch (error) {
-    // Never leak Stripe error details (which can include key fragments) to clients.
-    console.error("Checkout session creation failed", error);
-    return errorResponse("Unable to create checkout session", 502, origin);
-  }
-}
-
-interface ParsedWebhookEvent {
-  id: string;
-  type: string;
-  object: unknown;
-}
-
-function parseWebhookEvent(value: unknown): ParsedWebhookEvent | null {
-  if (!isRecord(value)) return null;
-  const { id, type, data } = value;
-  if (typeof id !== "string" || id.length === 0 || id.length > 200) return null;
-  if (typeof type !== "string" || type.length === 0 || type.length > 200) return null;
-  if (!isRecord(data) || !("object" in data)) return null;
-  return { id, type, object: data["object"] };
-}
-
-async function handleWebhook(request: Request, env: Env, origin: string | null): Promise<Response> {
-  const rawBody = new Uint8Array(await request.arrayBuffer());
-  if (rawBody.length === 0) return errorResponse("Empty request body", 400, origin);
-  if (rawBody.length > MAX_WEBHOOK_BYTES) return errorResponse("Payload too large", 413, origin);
-
-  const signature = request.headers.get("Stripe-Signature");
-  let validSignature = false;
-  try {
-    validSignature = await verifyStripeWebhookSignature(
-      rawBody,
-      signature,
-      env.STRIPE_WEBHOOK_SECRET,
-    );
-  } catch (error) {
-    console.error("Stripe signature verification failed", error);
-    return errorResponse("Webhook verification failed", 500, origin);
-  }
-  if (!validSignature) return errorResponse("Invalid Stripe signature", 400, origin);
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(rawBody)) as unknown;
-  } catch {
-    return errorResponse("Malformed event JSON", 400, origin);
-  }
-
-  const event = parseWebhookEvent(parsed);
-  if (!event) return errorResponse("Malformed Stripe event", 400, origin);
-
-  const eventKey = `evt:${event.id}`;
-  const alreadyProcessed = await env.USED_EVENTS_KV.get(eventKey);
-  if (alreadyProcessed !== null) {
-    return jsonResponse({ received: true, duplicate: true }, 200, origin);
-  }
-
-  if (event.type === "checkout.session.completed") {
-    const session = parseStripeCheckoutSession(event.object);
-    if (session && isPaidVictoryPassSession(session)) {
-      const passId = `pass_${session.id}`;
-      const existing = await env.PASS_KV.get(`pass:${passId}`);
-      if (existing === null) {
-        await writePass(passId, createPassRecord(session.id), env);
-      }
-    } else {
-      console.warn("Ignoring checkout.session.completed that is not a paid Victory Pass");
-    }
-  }
-
-  // Idempotency marker. KV is eventually consistent; the pass write above is
-  // keyed by session and only done when absent, so duplicate deliveries cannot
-  // increase the balance. See README for strict-atomicity notes.
-  await env.USED_EVENTS_KV.put(eventKey, "1", { expirationTtl: EVENT_TTL_SECONDS });
-  return jsonResponse({ received: true }, 200, origin);
-}
-
-async function handleExchange(request: Request, env: Env, origin: string | null): Promise<Response> {
-  const payload = await readJsonBody(request);
-  if (!isRecord(payload) || typeof payload.sessionId !== "string") {
-    return errorResponse("sessionId is required", 400, origin);
-  }
-  const sessionId = payload.sessionId;
-  if (!SESSION_ID_PATTERN.test(sessionId)) {
-    return errorResponse("Invalid sessionId", 400, origin);
-  }
-
-  const now = nowSeconds();
-  const passId = `pass_${sessionId}`;
-  const raw = await env.PASS_KV.get(`pass:${passId}`);
-  let record: PassRecord | null = raw === null ? null : parsePassRecord(raw);
-
-  if (raw !== null && record === null) {
-    return errorResponse("Pass record is corrupted", 500, origin);
-  }
-
-  if (record === null) {
-    // Webhook may be delayed: verify directly with Stripe before granting.
-    let session = null;
-    try {
-      session = await retrieveStripeSession(env.STRIPE_SECRET_KEY, sessionId);
-    } catch (error) {
-      console.error("Stripe session lookup failed", error);
-      return errorResponse("Payment verification unavailable", 502, origin);
-    }
-    if (!session || !isPaidVictoryPassSession(session)) {
-      return errorResponse("Payment not verified", 402, origin);
-    }
-    record = createPassRecord(sessionId, now);
-    await writePass(passId, record, env);
-  }
-
-  if (record.expiresAt <= now) {
-    return errorResponse("Victory Pass has expired", 410, origin);
-  }
-  if (record.remainingGames <= 0 && !isActiveGame(record, now)) {
-    return errorResponse("Victory Pass has no games remaining", 410, origin);
-  }
-
-  const token = await issuePassToken(passId, record, env);
-  const body: ExchangeResponse = { token, remainingGames: record.remainingGames };
-  return jsonResponse(body, 200, origin);
-}
 
 function getPayPalConfig(env: Env): PayPalConfig | null {
   const clientId = env.PAYPAL_CLIENT_ID.trim();
@@ -819,18 +672,6 @@ async function routeApi(
   origin: string | null,
 ): Promise<Response> {
   switch (url.pathname) {
-    case "/api/checkout":
-      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
-      return handleCheckout(env, url, origin);
-
-    case "/api/webhook/stripe":
-      if (request.method !== "POST") return methodNotAllowed("POST", origin);
-      return handleWebhook(request, env, origin);
-
-    case "/api/session/exchange":
-      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
-      return handleExchange(request, env, origin);
-
     case "/api/paypal/create-order":
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
       return handlePayPalCreateOrder(env, url, origin);

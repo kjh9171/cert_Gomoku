@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
 
 import {
   BOARD_SIZE,
@@ -10,7 +9,6 @@ import {
   validateMovePayload,
 } from "../src/worker/gomokuEngine.ts";
 import { signPassToken, verifyPassToken } from "../src/worker/jwt.ts";
-import { verifyStripeWebhookSignature } from "../src/worker/stripe.ts";
 
 function emptyBoard() {
   return Array.from({ length: BOARD_SIZE }, () => Array(BOARD_SIZE).fill(0));
@@ -139,27 +137,4 @@ test("JWT roundtrip and tamper rejection", async () => {
   const tampered = `${parts[0]}.${parts[1]}.${"A".repeat(parts[2].length)}`;
   assert.equal(await verifyPassToken(tampered, secret), null);
   assert.equal(await verifyPassToken("not-a-jwt", secret), null);
-});
-
-test("Stripe webhook signature verification", async () => {
-  const secret = "whsec_test_secret";
-  const rawBody = new TextEncoder().encode('{"id":"evt_1","type":"checkout.session.completed"}');
-  const now = Math.floor(Date.now() / 1000);
-  const hmac = createHmac("sha256", secret);
-  hmac.update(`${now}.`);
-  hmac.update(rawBody);
-  const signature = hmac.digest("hex");
-  const header = `t=${now},v1=${signature}`;
-
-  assert.equal(await verifyStripeWebhookSignature(rawBody, header, secret), true);
-  assert.equal(await verifyStripeWebhookSignature(rawBody, header, "wrong"), false);
-  assert.equal(
-    await verifyStripeWebhookSignature(rawBody, `t=${now + 400},v1=${signature}`, secret, 300),
-    false,
-  );
-
-  const tamperedBody = new TextEncoder().encode('{"id":"evt_2","type":"checkout.session.completed"}');
-  assert.equal(await verifyStripeWebhookSignature(tamperedBody, header, secret), false);
-  assert.equal(await verifyStripeWebhookSignature(rawBody, null, secret), false);
-  assert.equal(await verifyStripeWebhookSignature(rawBody, "t=abc,v1=zz", secret), false);
 });
