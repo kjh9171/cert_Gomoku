@@ -28,6 +28,7 @@ const undoLeftEl = document.getElementById("undoLeft");
 const undoBtn = document.getElementById("undoBtn");
 const resetBtn = document.getElementById("resetBtn");
 const buyPassBtn = document.getElementById("buyPassBtn");
+const buyPaypalBtn = document.getElementById("buyPaypalBtn");
 const toast = document.getElementById("toast");
 
 if (
@@ -39,6 +40,7 @@ if (
   !undoBtn ||
   !resetBtn ||
   !buyPassBtn ||
+  !buyPaypalBtn ||
   !toast
 ) {
   throw new Error("Required UI element is missing");
@@ -639,12 +641,52 @@ async function buyPass() {
   }
 }
 
+async function buyWithPayPal() {
+  if (buyPaypalBtn.disabled) return;
+  const original = buyPaypalBtn.textContent;
+  buyPaypalBtn.disabled = true;
+  buyPaypalBtn.textContent = "PayPal로 이동 중…";
+  try {
+    const data = await postJson("/api/paypal/create-order", {}, false);
+    if (!data || typeof data.approveUrl !== "string") {
+      throw new Error("PayPal 주문을 생성하지 못했습니다.");
+    }
+    window.location.assign(data.approveUrl);
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : "PayPal 결제를 시작하지 못했습니다.", true);
+    buyPaypalBtn.disabled = false;
+    buyPaypalBtn.textContent = original;
+  }
+}
+
+/** Stores an issued pass token, then starts/refreshes the covered game. */
+async function applyPassToken(data) {
+  if (!data || typeof data.token !== "string" || data.token.length === 0) return false;
+  setToken(data.token);
+  passActive = Number(data.remainingGames) > 0;
+  remainingGames = Number.isInteger(data.remainingGames) ? data.remainingGames : 0;
+  updatePassUI();
+
+  try {
+    const started = await postJson("/api/game/start", {});
+    passActive = Boolean(started.passActive);
+    remainingGames = Number.isInteger(started.remainingGames) ? started.remainingGames : 0;
+    updatePassUI();
+  } catch {
+    // The first /api/move will lazily cover the game instead.
+  }
+  return true;
+}
+
 undoBtn.addEventListener("click", undoMove);
 resetBtn.addEventListener("click", () => {
   void resetGame();
 });
 buyPassBtn.addEventListener("click", () => {
   void buyPass();
+});
+buyPaypalBtn.addEventListener("click", () => {
+  void buyWithPayPal();
 });
 hintToggle.addEventListener("change", () => {
   drawBoard();
@@ -663,27 +705,17 @@ window.addEventListener(
 // ---------------------------------------------------------------------------
 async function initSession() {
   const params = new URLSearchParams(window.location.search);
-  const sessionId = params.get("session_id");
-  const canceled = params.get("canceled");
+  const stripeSessionId = params.get("session_id");
+  const stripeCanceled = params.get("canceled");
+  const paypalReturn = params.get("paypal_return");
+  const paypalOrderId = params.get("token");
+  const paypalCanceled = params.get("paypal_canceled");
 
-  if (sessionId) {
+  if (stripeSessionId) {
     setStatus("결제 승인 확인 중…");
     try {
-      const data = await postJson("/api/session/exchange", { sessionId }, false);
-      if (typeof data.token === "string" && data.token.length > 0) {
-        setToken(data.token);
-        passActive = Number(data.remainingGames) > 0;
-        remainingGames = Number.isInteger(data.remainingGames) ? data.remainingGames : 0;
-        updatePassUI();
-
-        // Start the first covered game now so the badge shows the real balance.
-        try {
-          const started = await postJson("/api/game/start", {});
-          passActive = Boolean(started.passActive);
-          remainingGames = Number.isInteger(started.remainingGames) ? started.remainingGames : 0;
-        } catch {
-          // The first /api/move will lazily cover the game instead.
-        }
+      const data = await postJson("/api/session/exchange", { sessionId: stripeSessionId }, false);
+      if (await applyPassToken(data)) {
         setStatus("🏆 승리 패스 활성화 완료! 첫 수를 두세요.");
       }
     } catch (error) {
@@ -691,8 +723,23 @@ async function initSession() {
       setStatus("결제를 확인하지 못했습니다. 다시 시도해 주세요.");
     }
     window.history.replaceState({}, "", "/");
-  } else if (canceled) {
+  } else if (paypalReturn && paypalOrderId) {
+    setStatus("PayPal 결제 확인 중…");
+    try {
+      const data = await postJson("/api/paypal/capture", { orderId: paypalOrderId }, false);
+      if (await applyPassToken(data)) {
+        setStatus("🏆 승리 패스 활성화 완료! 첫 수를 두세요.");
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "PayPal 결제 확인에 실패했습니다.", true);
+      setStatus("PayPal 결제를 확인하지 못했습니다. 다시 시도해 주세요.");
+    }
+    window.history.replaceState({}, "", "/");
+  } else if (stripeCanceled) {
     showToast("결제가 취소되었습니다.");
+    window.history.replaceState({}, "", "/");
+  } else if (paypalCanceled) {
+    showToast("PayPal 결제가 취소되었습니다.");
     window.history.replaceState({}, "", "/");
   } else if (getToken()) {
     try {

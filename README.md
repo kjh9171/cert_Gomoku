@@ -1,12 +1,12 @@
 # GOMOKU PRO — Victory Pass Edition
 
-15×15 오목 게임 + $1.00 Stripe Victory Pass(3판 핸디캡 · 황금 수 힌트 · 무제한 무르기)를
-Cloudflare Workers Static Assets 위에서 운영하는 서버리스 웹 앱입니다.
+15×15 오목 게임 + $1.00 Victory Pass(3판 핸디캡 · 황금 수 힌트 · 무제한 무르기)를
+Cloudflare Workers Static Assets 위에서 운영하는 서버리스 웹 앱입니다. 결제는 Stripe와 PayPal을 모두 지원합니다.
 
 - **Frontend:** Vanilla HTML/CSS/JS, Canvas 2D, Web Audio API (외부 이미지/오디오 에셋 없음)
 - **Backend:** Cloudflare Workers + TypeScript (표준 `fetch` 핸들러)
 - **State:** Cloudflare KV (`PASS_KV`, `USED_EVENTS_KV`)
-- **Payments:** Stripe Checkout ($1.00) + 서명 검증 Webhook
+- **Payments:** Stripe Checkout + PayPal Orders v2 ($1.00), 서명 검증 Webhook
 - **Auth:** Web Crypto HMAC-SHA256 JWT (Victory Pass 토큰)
 
 ---
@@ -23,17 +23,20 @@ Cloudflare Workers Static Assets 위에서 운영하는 서버리스 웹 앱입�
 │       ├── types.ts         # 공통 인터페이스 (BoardState, MoveRequest, MoveResponse, PassRecord, Env ...)
 │       ├── jwt.ts           # HS256 JWT 발급/검증 (crypto.subtle)
 │       ├── stripe.ts        # Checkout 세션 생성/조회, Webhook 서명 검증
+│       ├── paypal.ts        # PayPal Orders v2, 캡처 검증, Webhook 서명 검증
 │       ├── gomokuEngine.ts  # 5목 판정, 보드 검증, 일반/핸디캡 AI, 황금 수 계산
-│       └── index.ts         # API 라우터, KV 패스 상태, CORS, Stripe Webhook
+│       └── index.ts         # API 라우터, KV 패스 상태, CORS, Stripe/PayPal Webhook
 ├── public/
 │   ├── index.html
 │   ├── style.css
 │   ├── app.js              # Canvas 렌더링, Web Audio, API 연동
 │   └── _headers            # CSP 등 정적 자산 보안 헤더
 ├── tests/
-│   └── engine.test.mjs     # 엔진/JWT/Webhook 서명 단위 테스트
+│   ├── engine.test.mjs     # 엔진/JWT/Webhook 서명 단위 테스트
+│   └── paypal.test.mjs     # PayPal 주문/캡처/웹훅 파싱 테스트
 └── scripts/
-    └── integration-test.mjs # wrangler dev 대상 E2E 검증
+    ├── setup-kv.mjs        # KV 네임스페이스 생성 + wrangler.toml 패치
+    └── integration-test.mjs # wrangler dev + PayPal mock E2E 검증
 ```
 
 ---
@@ -46,21 +49,22 @@ cp .dev.vars.example .dev.vars   # 로컬 전용 더미 값으로 채우기
 npm run dev                     # http://127.0.0.1:8787
 ```
 
-`.dev.vars`는 Git에 커밋하지 않습니다( `.gitignore` ). 실제 Stripe 키를 로컬에 둘 필요는 없으며,
-결제 흐름을 제외한 게임/패스/보안 로직은 더미 값으로 검증할 수 있습니다.
+`.dev.vars`는 Git에 커밋하지 않습니다( `.gitignore` ). 실제 Stripe/PayPal 키를 로컬에 둘 필요는 없으며,
+결제 흐름을 제외한 게임/패스/보안 로직은 더미 값으로 검증할 수 있습니다. PayPal API는
+`PAYPAL_API_BASE`로 mock 서버에 연결할 수 있습니다( `scripts/integration-test.mjs` 참고).
 
 ### 검증 명령어
 
 ```bash
 npm run typecheck              # tsc --noEmit
-npm test                       # 엔진 + JWT + Stripe 서명 단위 테스트
+npm test                       # 엔진 + JWT + Stripe/PayPal 서명 단위 테스트
 node scripts/integration-test.mjs  # wrangler dev가 실행 중일 때 E2E 검증
 npx wrangler deploy --dry-run   # 번들/바인딩/에셋 검증
 ```
 
 ---
 
-## 3. Cloudflare / Stripe 설정
+## 3. Cloudflare / Stripe / PayPal 설정
 
 ### KV 네임스페이스
 
@@ -88,9 +92,15 @@ node scripts/setup-kv.mjs --pass-id <32-hex-id> --events-id <32-hex-id>
 npx wrangler secret put STRIPE_SECRET_KEY     # sk_test_... / sk_live_...
 npx wrangler secret put STRIPE_WEBHOOK_SECRET # whsec_...
 npx wrangler secret put JWT_SECRET            # 32바이트 이상 랜덤 문자열
+npx wrangler secret put PAYPAL_CLIENT_ID
+npx wrangler secret put PAYPAL_CLIENT_SECRET
+npx wrangler secret put PAYPAL_WEBHOOK_ID      # 선택: PayPal Webhook 사용 시
 ```
 
 `JWT_SECRET` 예시 생성: `openssl rand -base64 48`
+
+> **주의:** 결제 대시보드의 Secret key를 채팅·이슈·커밋에 붙여넣었다면 이미 노출된 것으로 간주하고
+> 대시보드에서 즉시 재발급(rotate)하세요. 이 저장소는 키 값을 포함하지 않습니다.
 
 ### CORS 도메인
 
@@ -113,8 +123,32 @@ Stripe Dashboard → Developers → Webhooks:
 - Event: `checkout.session.completed`
 - Signing secret을 `STRIPE_WEBHOOK_SECRET`에 등록
 
-Checkout 성공 URL은 서버가 `ALLOWED_ORIGIN` 기준으로 생성합니다
+Checkout 성공 URL은 서버가 요청 출처 기준으로 생성합니다
 (`/?session_id={CHECKOUT_SESSION_ID}`).
+
+### PayPal
+
+1. PayPal Developer Dashboard에서 REST API 앱을 만들고 Client ID / Secret을 발급합니다.
+2. Worker 시크릿으로 등록합니다.
+
+   ```bash
+   npx wrangler secret put PAYPAL_CLIENT_ID
+   npx wrangler secret put PAYPAL_CLIENT_SECRET
+   ```
+
+3. `wrangler.toml`의 `PAYPAL_ENV`를 설정합니다: `sandbox`(기본) 또는 `live`.
+
+4. (권장) PayPal Webhook을 추가합니다.
+   - URL: `https://<배포-도메인>/api/paypal/webhook`
+   - Event: `PAYMENT.CAPTURE.COMPLETED`
+   - 생성된 Webhook ID를 `PAYPAL_WEBHOOK_ID` 시크릿으로 등록
+
+결제 흐름: `/api/paypal/create-order` → PayPal 승인 → `return_url` 복귀
+(`?paypal_return=1&token=<orderId>`) → `/api/paypal/capture`에서 금액·통화·상태를 재검증한 뒤 패스 발급.
+
+**요금제 ID(`P-...`)에 대해:** PayPal의 `P-...` ID는 구독(Billing Plan)용입니다. 현재 상품은
+"$1 = 3판" 1회 결제이므로 Orders v2를 사용하며 요금제 ID는 사용하지 않습니다. 정기 구독 모델을
+원한다면 Subscriptions API로 별도 설계해야 합니다.
 
 ### 배포
 
@@ -142,6 +176,9 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 | POST | `/api/checkout` | — | $1.00 Stripe Checkout 세션 생성, `{ url, sessionId }` 반환 |
 | POST | `/api/webhook/stripe` | Stripe-Signature | 결제 완료 이벤트 검증 후 `PASS_KV`에 3판 지급 |
 | POST | `/api/session/exchange` | — | `{ sessionId }` 검증 후 JWT + 잔여 횟수 발급 (Webhook 지연 폴백 포함) |
+| POST | `/api/paypal/create-order` | — | $1.00 PayPal 주문 생성, `{ orderId, approveUrl }` 반환 |
+| POST | `/api/paypal/capture` | — | `{ orderId }` 캡처·금액 검증 후 JWT + 잔여 횟수 발급 |
+| POST | `/api/paypal/webhook` | PayPal 서명 헤더 | PayPal Webhook 검증 및 패스 지급 (멱등) |
 | GET | `/api/pass/status` | Bearer JWT | 패스 활성 여부/잔여 횟수 조회 |
 | POST | `/api/game/start` | Bearer JWT (선택) | 게임 1판 소비/재개. 패스가 없으면 `passActive: false` |
 | POST | `/api/move` | Bearer JWT (선택) | 보드 검증 → AI 응수 → 승리 판정 → (패스 시) 황금 수 반환 |
@@ -180,10 +217,13 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 - **세션 교환:** Stripe API로 `payment_status === "paid"`, `status === "complete"`,
   `amount_total === 100`, `currency === "usd"`, 상품 metadata를 모두 확인합니다.
   KV에 만료된 패스 기록이 남아 있으면 재지급하지 않습니다.
+- **PayPal:** 주문 생성 시 `pp_order:<orderId>` 마커를 KV에 저장하고, 캡처 시
+  `COMPLETED`, `USD`, 정확히 `$1.00`인지 검증합니다. 재시도는 `PayPal-Request-Id`와 기존 패스 조회로
+  멱등 처리하며, Webhook은 PayPal의 `verify-webhook-signature` API로 검증합니다.
 - **보드 검증:** 15×15 크기, 셀 값 `0|1|2`, 흑 = 백 + 1(플레이어 착수 직후), `lastMove` 일치,
   이미 종료된 보드 거부. 점유 좌표에는 AI가 착수하지 않습니다.
-- **CORS:** `ALLOWED_ORIGIN` 외 Origin은 403. 로컬 예외는 요청 host가 로컬일 때만 적용.
-- **시크릿 격리:** Stripe/JWT 키는 `wrangler secret`으로만 주입하며 프론트엔드 번들에 없습니다.
+- **CORS:** `ALLOWED_ORIGIN`과 Worker 자신의 Origin 외에는 403. 로컬 예외는 요청 host가 로컬일 때만 적용.
+- **시크릿 격리:** Stripe/PayPal/JWT 키는 `wrangler secret`으로만 주입하며 프론트엔드 번들에 없습니다.
 - **정적 자산:** CSP, `nosniff`, `Referrer-Policy: no-referrer`, `frame-ancestors 'none'` 등
   (`public/_headers`).
 
@@ -198,7 +238,7 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 - 게임을 시작(첫 수 또는 `/api/game/start`)할 때 1판이 차감됩니다.
 - 한 판은 최대 6시간 동안 활성 상태로 유지되어, 3번째 판이 `remainingGames: 0`이 된 뒤에도
   끝까지 플레이할 수 있습니다.
-- 3판을 모두 쓰면 `/api/session/exchange`는 410을 반환하며 재지급하지 않습니다.
+- 3판을 모두 쓰면 `/api/session/exchange`와 `/api/paypal/capture`는 410을 반환하며 재지급하지 않습니다.
 
 ---
 
@@ -222,6 +262,11 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
    것을 권장합니다.
 6. **장목 규칙:** 렌주(Renju)처럼 흑의 장목을 금수로 처리하지 않습니다. 필요하면 `checkWin`과
    보드 검증에 금수 규칙을 추가해야 합니다.
+7. **PayPal 수령 지연:** `/api/paypal/capture`는 사용자가 return URL로 돌아와야 패스를 지급합니다.
+   Webhook(`PAYPAL_WEBHOOK_ID`)을 설정하면 탭을 닫은 경우도 복구할 수 있습니다. Webhook 미설정 시
+   결제 후 브라우저를 닫으면 고객 지원이 필요할 수 있습니다.
+8. **PayPal 구독 상품:** 현재는 1회 결제입니다. 제공된 `P-...` 요금제 ID는 구독 플랜이므로 사용하지
+   않습니다. 정기 과금을 원하면 Subscriptions API와 패스 갱신 정책을 별도로 구현해야 합니다.
 
 ---
 
@@ -230,12 +275,13 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 | 검증 | 결과 |
 | --- | --- |
 | `tsc --noEmit` | ✅ 0 errors |
-| 단위 테스트 (`npm test`) | ✅ 9/9 pass |
-| E2E (`scripts/integration-test.mjs`, `wrangler dev`) | ✅ 14/14 pass |
+| 단위 테스트 (`npm test`) | ✅ 15/15 pass |
+| E2E (`scripts/integration-test.mjs`, `wrangler dev` + PayPal mock) | ✅ 19/19 pass |
 | 위조/만료 Stripe 서명 | ✅ 400 |
 | 패스 없이 `/api/move` | ✅ `hintMove: null`, AI 방어 |
 | 패스 토큰으로 `/api/move` | ✅ `hintMove` 반환, AI 방어 회피 |
-| 중복 Webhook | ✅ 200 + `duplicate: true` |
+| 중복 Webhook (Stripe/PayPal) | ✅ 200 + `duplicate: true` |
+| PayPal 주문 → 캡처 → 패스 발급 | ✅ mock API로 검증 |
 | `wrangler deploy --dry-run` | ✅ KV 2개 + ASSETS 바인딩 확인 |
 
-실제 Stripe 결제 리다이렉트는 테스트 키를 등록한 뒤 수동으로 확인해야 합니다.
+실제 Stripe/PayPal 결제 리다이렉트는 각 대시보드의 샌드박스 키를 등록한 뒤 수동으로 확인해야 합니다.

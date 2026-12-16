@@ -13,6 +13,8 @@ run_worker_first = ["/api/*"]
 # Production cross-origin allowlist. Same-origin requests are always allowed,
 # so the deployed Worker URL does not need to be listed here.
 ALLOWED_ORIGIN = "https://gomoku-victory-pass.example.workers.dev"
+# "sandbox" or "live". Use sandbox until the full payment flow is verified.
+PAYPAL_ENV = "sandbox"
 
 # Real namespace IDs are required for deployment. Run:
 #   npx wrangler login && node scripts/setup-kv.mjs
@@ -29,3 +31,6 @@ id = "cf4e7771763848f0ac202978c26d68f4"
 #   npx wrangler secret put STRIPE_SECRET_KEY
 #   npx wrangler secret put STRIPE_WEBHOOK_SECRET
 #   npx wrangler secret put JWT_SECRET
+#   npx wrangler secret put PAYPAL_CLIENT_ID
+#   npx wrangler secret put PAYPAL_CLIENT_SECRET
+#   npx wrangler secret put PAYPAL_WEBHOOK_ID   # optional, enables PayPal webhooks

@@ -7,10 +7,105 @@
  */
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { createServer } from "node:http";
 
 const BASE_URL = process.env.BASE_URL ?? "http://127.0.0.1:8787";
 const WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET ?? "whsec_local_test_secret";
 const SIZE = 15;
+
+// ---------------------------------------------------------------------------
+// Mock PayPal API (the Worker points at it via PAYPAL_API_BASE in .dev.vars)
+// ---------------------------------------------------------------------------
+let mockOrderCounter = 0;
+
+function nextOrderId() {
+  mockOrderCounter += 1;
+  return `MOCKORDER${String(mockOrderCounter).padStart(4, "0")}`;
+}
+
+function mockCapturePayload(orderId) {
+  return {
+    id: orderId,
+    status: "COMPLETED",
+    purchase_units: [
+      {
+        payments: {
+          captures: [
+            {
+              id: `CAP${orderId}`,
+              status: "COMPLETED",
+              amount: { value: "1.00", currency_code: "USD" },
+            },
+          ],
+        },
+      },
+    ],
+  };
+}
+
+const paypalMock = createServer((req, res) => {
+  let body = "";
+  req.on("data", (chunk) => {
+    body += chunk;
+  });
+  req.on("end", () => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1:8901");
+    res.setHeader("Content-Type", "application/json");
+
+    if (url.pathname === "/v1/oauth2/token") {
+      res.end(JSON.stringify({ access_token: "mock-access-token", expires_in: 3600 }));
+      return;
+    }
+
+    if (url.pathname === "/v2/checkout/orders" && req.method === "POST") {
+      const orderId = nextOrderId();
+      res.end(
+        JSON.stringify({
+          id: orderId,
+          status: "PAYER_ACTION_REQUIRED",
+          links: [
+            { rel: "self", href: `http://127.0.0.1:8901/v2/checkout/orders/${orderId}` },
+            {
+              rel: "payer-action",
+              href: `https://www.sandbox.paypal.com/checkoutnow?token=${orderId}`,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    const captureMatch = /^\/v2\/checkout\/orders\/([A-Z0-9]+)\/capture$/.exec(url.pathname);
+    if (captureMatch) {
+      res.end(JSON.stringify(mockCapturePayload(captureMatch[1])));
+      return;
+    }
+
+    const orderMatch = /^\/v2\/checkout\/orders\/([A-Z0-9]+)$/.exec(url.pathname);
+    if (orderMatch) {
+      res.end(JSON.stringify(mockCapturePayload(orderMatch[1])));
+      return;
+    }
+
+    if (url.pathname === "/v1/notifications/verify-webhook-signature") {
+      let verified = true;
+      try {
+        const parsed = JSON.parse(body);
+        verified = parsed.transmission_sig !== "bad-signature";
+      } catch {
+        verified = false;
+      }
+      res.end(JSON.stringify({ verification_status: verified ? "SUCCESS" : "FAILURE" }));
+      return;
+    }
+
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: "mock route not found" }));
+  });
+});
+
+await new Promise((resolve) => paypalMock.listen(8901, "127.0.0.1", resolve));
+
 
 function emptyBoard() {
   return Array.from({ length: SIZE }, () => Array(SIZE).fill(0));
@@ -264,7 +359,112 @@ let token = "";
   pass("unbalanced board -> 400");
 }
 
-// 13. CORS ------------------------------------------------------------------
+// 13. PayPal create -> capture -> pass --------------------------------------
+let paypalOrderId = "";
+let paypalToken = "";
+{
+  const { response, body } = await jsonFetch("/api/paypal/create-order", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(response.status, 200);
+  assert.equal(typeof body.approveUrl, "string");
+  assert.match(body.approveUrl, /^https:\/\/www\.sandbox\.paypal\.com\//);
+  paypalOrderId = body.orderId;
+  pass("PayPal order creation returns an approval URL");
+}
+{
+  const { response, body } = await jsonFetch("/api/paypal/capture", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ orderId: paypalOrderId }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(typeof body.token, "string");
+  assert.equal(body.remainingGames, 3);
+  paypalToken = body.token;
+  pass("PayPal capture issues a pass token");
+}
+{
+  const { body } = await jsonFetch("/api/game/start", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${paypalToken}`, "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(body.passActive, true);
+  assert.equal(body.remainingGames, 2);
+  pass("PayPal pass covers a game");
+}
+{
+  const { body } = await jsonFetch("/api/paypal/capture", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ orderId: paypalOrderId }),
+  });
+  assert.equal(body.remainingGames, 2);
+  pass("PayPal capture is idempotent");
+}
+
+// 14. PayPal webhook signature + idempotency --------------------------------
+{
+  const created = await jsonFetch("/api/paypal/create-order", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  });
+  const orderId = created.body.orderId;
+  const event = {
+    id: `WH-${Date.now()}`,
+    event_type: "PAYMENT.CAPTURE.COMPLETED",
+    resource: {
+      id: `CAP${orderId}`,
+      status: "COMPLETED",
+      amount: { value: "1.00", currency_code: "USD" },
+      supplementary_data: { related_ids: { order_id: orderId } },
+    },
+  };
+  const headers = {
+    "Content-Type": "application/json",
+    "paypal-transmission-id": "tx-1",
+    "paypal-transmission-time": new Date().toISOString(),
+    "paypal-cert-url": "https://api.paypal.com/cert.pem",
+    "paypal-auth-algo": "SHA256withRSA",
+    "paypal-transmission-sig": "mock-signature",
+  };
+
+  const first = await jsonFetch("/api/paypal/webhook", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(event),
+  });
+  assert.equal(first.response.status, 200);
+
+  const duplicate = await jsonFetch("/api/paypal/webhook", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(event),
+  });
+  assert.equal(duplicate.body.duplicate, true);
+
+  const rejected = await jsonFetch("/api/paypal/webhook", {
+    method: "POST",
+    headers: { ...headers, "paypal-transmission-sig": "bad-signature" },
+    body: JSON.stringify({ ...event, id: `${event.id}-bad` }),
+  });
+  assert.equal(rejected.response.status, 400);
+
+  const capture = await jsonFetch("/api/paypal/capture", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ orderId }),
+  });
+  assert.equal(capture.response.status, 200);
+  assert.equal(capture.body.remainingGames, 3);
+  pass("PayPal webhook verifies, is idempotent and rejects bad signatures");
+}
+
+// 15. CORS ------------------------------------------------------------------
 {
   const evil = await fetch(`${BASE_URL}/api/pass/status`, {
     headers: { Origin: "https://evil.example" },
@@ -295,5 +495,7 @@ let token = "";
   assert.equal(preflight.headers.get("access-control-allow-origin"), "http://localhost:8787");
   pass("strict CORS: evil origin 403, localhost/same-origin allowed, preflight 204");
 }
+
+await new Promise((resolve) => paypalMock.close(resolve));
 
 console.log(`\n${results.length} integration checks passed`);

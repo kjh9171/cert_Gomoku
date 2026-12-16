@@ -20,7 +20,8 @@ export interface Coordinate {
 export interface PassRecord {
   /** Number of fully unused games left. Decremented when a pass game starts. */
   remainingGames: number;
-  stripeSessionId: string;
+  /** Stripe Checkout Session ID or PayPal Order ID that funded this pass. */
+  paymentReference: string;
   /** Unix seconds. */
   expiresAt: number;
   /**
@@ -33,7 +34,7 @@ export interface PassRecord {
 
 /** Claims inside the HMAC-SHA256 pass JWT. */
 export interface JwtPassPayload {
-  /** Opaque pass id, currently `pass_<stripe checkout session id>`. */
+  /** Opaque pass id, such as `pass_<stripe session id>` or `pass_pp_<order id>`. */
   passId: string;
   /** Issued at, Unix seconds. */
   iat: number;
@@ -90,6 +91,17 @@ export interface ExchangeResponse {
   remainingGames: number;
 }
 
+/** Response of POST /api/paypal/create-order. */
+export interface PayPalCreateOrderResponse {
+  orderId: string;
+  approveUrl: string;
+}
+
+/** Body of POST /api/paypal/capture. */
+export interface PayPalCaptureRequest {
+  orderId: string;
+}
+
 export interface ErrorResponse {
   error: string;
 }
@@ -123,4 +135,12 @@ export interface Env {
   STRIPE_WEBHOOK_SECRET: string;
   JWT_SECRET: string;
   ALLOWED_ORIGIN: string;
+  PAYPAL_CLIENT_ID: string;
+  PAYPAL_CLIENT_SECRET: string;
+  /** "sandbox" (default) or "live". */
+  PAYPAL_ENV: string;
+  /** Required only for POST /api/paypal/webhook verification. */
+  PAYPAL_WEBHOOK_ID?: string;
+  /** Optional override, used by local tests to point at a mock PayPal API. */
+  PAYPAL_API_BASE?: string;
 }

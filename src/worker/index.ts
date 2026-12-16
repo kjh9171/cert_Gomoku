@@ -13,6 +13,17 @@ import {
 } from "./gomokuEngine";
 import { signPassToken, verifyPassToken } from "./jwt";
 import {
+  capturePayPalOrder,
+  createPayPalOrder,
+  isVictoryPassCapture,
+  parsePayPalWebhookEvent,
+  parseWebhookCapture,
+  readPayPalWebhookHeaders,
+  resolvePayPalApiBase,
+  verifyPayPalWebhookSignature,
+} from "./paypal";
+import type { PayPalCapture, PayPalConfig } from "./paypal";
+import {
   createStripeCheckoutSession,
   isPaidVictoryPassSession,
   parseStripeCheckoutSession,
@@ -28,6 +39,7 @@ import type {
   MoveResponse,
   PassRecord,
   PassStatusResponse,
+  PayPalCreateOrderResponse,
 } from "./types";
 
 const PASS_TTL_SECONDS = 60 * 60 * 24 * 7;
@@ -37,6 +49,9 @@ const GAMES_PER_PASS = 3;
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_WEBHOOK_BYTES = 256 * 1024;
 const SESSION_ID_PATTERN = /^cs_[A-Za-z0-9_]{10,200}$/;
+const PAYPAL_ORDER_ID_PATTERN = /^[A-Z0-9]{8,40}$/i;
+const PAYPAL_ORDER_PREFIX = "pp_order:";
+const PAYPAL_ORDER_TTL_SECONDS = 60 * 60 * 2;
 
 interface ResolvedPass {
   passId: string;
@@ -51,6 +66,12 @@ interface Coverage {
 interface CorsResult {
   origin: string | null;
   allowed: boolean;
+}
+
+interface PayPalOrderMarker {
+  origin: string;
+  createdAt: number;
+  amountCents: number;
 }
 
 class HttpError extends Error {
@@ -229,7 +250,8 @@ function parsePassRecord(raw: string): PassRecord | null {
   }
   if (!isRecord(value)) return null;
 
-  const { remainingGames, stripeSessionId, expiresAt, activeGameStartedAt } = value;
+  const { remainingGames, paymentReference, stripeSessionId, expiresAt, activeGameStartedAt } =
+    value;
   if (
     typeof remainingGames !== "number" ||
     !Number.isInteger(remainingGames) ||
@@ -238,7 +260,14 @@ function parsePassRecord(raw: string): PassRecord | null {
   ) {
     return null;
   }
-  if (typeof stripeSessionId !== "string" || stripeSessionId.length === 0) return null;
+  // `stripeSessionId` is the legacy field name; accept it for existing records.
+  const reference =
+    typeof paymentReference === "string"
+      ? paymentReference
+      : typeof stripeSessionId === "string"
+        ? stripeSessionId
+        : null;
+  if (!reference || reference.length === 0) return null;
   if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null;
 
   let active: number | null = null;
@@ -251,16 +280,16 @@ function parsePassRecord(raw: string): PassRecord | null {
 
   return {
     remainingGames,
-    stripeSessionId,
+    paymentReference: reference,
     expiresAt: Math.floor(expiresAt),
     activeGameStartedAt: active === null ? null : Math.floor(active),
   };
 }
 
-function createPassRecord(sessionId: string, now = nowSeconds()): PassRecord {
+function createPassRecord(paymentReference: string, now = nowSeconds()): PassRecord {
   return {
     remainingGames: GAMES_PER_PASS,
-    stripeSessionId: sessionId,
+    paymentReference,
     expiresAt: now + PASS_TTL_SECONDS,
     activeGameStartedAt: null,
   };
@@ -273,6 +302,26 @@ function createPassRecord(sessionId: string, now = nowSeconds()): PassRecord {
  */
 async function writePass(passId: string, record: PassRecord, env: Env): Promise<void> {
   await env.PASS_KV.put(`pass:${passId}`, JSON.stringify(record));
+}
+
+async function issuePassToken(passId: string, record: PassRecord, env: Env): Promise<string> {
+  const ttl = Math.max(60, record.expiresAt - nowSeconds());
+  return signPassToken(passId, env.JWT_SECRET, ttl);
+}
+
+function parsePayPalOrderMarker(raw: string): PayPalOrderMarker | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+  if (!isRecord(value)) return null;
+  const { origin, createdAt, amountCents } = value;
+  if (typeof origin !== "string" || origin.length === 0) return null;
+  if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) return null;
+  if (amountCents !== 100) return null;
+  return { origin, createdAt: Math.floor(createdAt), amountCents };
 }
 
 function isActiveGame(record: PassRecord, now: number): boolean {
@@ -485,10 +534,171 @@ async function handleExchange(request: Request, env: Env, origin: string | null)
     return errorResponse("Victory Pass has no games remaining", 410, origin);
   }
 
-  const ttl = Math.max(60, record.expiresAt - now);
-  const token = await signPassToken(passId, env.JWT_SECRET, ttl);
+  const token = await issuePassToken(passId, record, env);
   const body: ExchangeResponse = { token, remainingGames: record.remainingGames };
   return jsonResponse(body, 200, origin);
+}
+
+function getPayPalConfig(env: Env): PayPalConfig | null {
+  const clientId = env.PAYPAL_CLIENT_ID.trim();
+  const clientSecret = env.PAYPAL_CLIENT_SECRET.trim();
+  if (clientId.length === 0 || clientSecret.length === 0) return null;
+  return {
+    clientId,
+    clientSecret,
+    apiBase: resolvePayPalApiBase(env.PAYPAL_ENV, env.PAYPAL_API_BASE),
+  };
+}
+
+async function handlePayPalCreateOrder(
+  env: Env,
+  url: URL,
+  origin: string | null,
+): Promise<Response> {
+  const config = getPayPalConfig(env);
+  if (!config) return errorResponse("PayPal is not configured", 503, origin);
+
+  try {
+    const order = await createPayPalOrder(config, url.origin);
+    const marker: PayPalOrderMarker = {
+      origin: url.origin,
+      createdAt: nowSeconds(),
+      amountCents: 100,
+    };
+    await env.PASS_KV.put(
+      `${PAYPAL_ORDER_PREFIX}${order.id}`,
+      JSON.stringify(marker),
+      { expirationTtl: PAYPAL_ORDER_TTL_SECONDS },
+    );
+    const body: PayPalCreateOrderResponse = {
+      orderId: order.id,
+      approveUrl: order.approveUrl,
+    };
+    return jsonResponse(body, 200, origin);
+  } catch (error) {
+    console.error("PayPal order creation failed", error);
+    return errorResponse("Unable to create PayPal order", 502, origin);
+  }
+}
+
+async function handlePayPalCapture(
+  request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
+  const payload = await readJsonBody(request);
+  if (
+    !isRecord(payload) ||
+    typeof payload.orderId !== "string" ||
+    !PAYPAL_ORDER_ID_PATTERN.test(payload.orderId)
+  ) {
+    return errorResponse("Invalid orderId", 400, origin);
+  }
+
+  const orderId = payload.orderId;
+  const passId = `pass_pp_${orderId}`;
+  const now = nowSeconds();
+  const raw = await env.PASS_KV.get(`pass:${passId}`);
+  let record: PassRecord | null = raw === null ? null : parsePassRecord(raw);
+  if (raw !== null && record === null) {
+    return errorResponse("Pass record is corrupted", 500, origin);
+  }
+
+  // Capture is idempotent: a retry returns a fresh token for the same pass.
+  if (record !== null) {
+    if (record.expiresAt <= now) return errorResponse("Victory Pass has expired", 410, origin);
+    const token = await issuePassToken(passId, record, env);
+    const body: ExchangeResponse = { token, remainingGames: record.remainingGames };
+    return jsonResponse(body, 200, origin);
+  }
+
+  const config = getPayPalConfig(env);
+  if (!config) return errorResponse("PayPal is not configured", 503, origin);
+
+  const markerRaw = await env.PASS_KV.get(`${PAYPAL_ORDER_PREFIX}${orderId}`);
+  if (markerRaw === null || parsePayPalOrderMarker(markerRaw) === null) {
+    return errorResponse("Unknown PayPal order", 400, origin);
+  }
+
+  let capture: PayPalCapture;
+  try {
+    capture = await capturePayPalOrder(config, orderId);
+  } catch (error) {
+    console.error("PayPal capture failed", error);
+    return errorResponse("PayPal capture failed", 502, origin);
+  }
+
+  if (!isVictoryPassCapture(capture)) {
+    return errorResponse("Payment amount does not match", 402, origin);
+  }
+
+  record = createPassRecord(orderId, now);
+  await writePass(passId, record, env);
+
+  const token = await issuePassToken(passId, record, env);
+  const body: ExchangeResponse = { token, remainingGames: record.remainingGames };
+  return jsonResponse(body, 200, origin);
+}
+
+async function handlePayPalWebhook(
+  request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
+  const rawBody = new Uint8Array(await request.arrayBuffer());
+  if (rawBody.length === 0) return errorResponse("Empty request body", 400, origin);
+  if (rawBody.length > MAX_WEBHOOK_BYTES) return errorResponse("Payload too large", 413, origin);
+
+  const config = getPayPalConfig(env);
+  if (!config) return errorResponse("PayPal is not configured", 503, origin);
+  const webhookId = env.PAYPAL_WEBHOOK_ID?.trim() ?? "";
+  if (webhookId.length === 0) {
+    return errorResponse("PayPal webhook is not configured", 503, origin);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(rawBody)) as unknown;
+  } catch {
+    return errorResponse("Malformed event JSON", 400, origin);
+  }
+
+  const event = parsePayPalWebhookEvent(parsed);
+  if (!event) return errorResponse("Malformed PayPal event", 400, origin);
+
+  const headers = readPayPalWebhookHeaders(request.headers);
+  if (!headers) return errorResponse("Missing PayPal signature headers", 400, origin);
+
+  let verified = false;
+  try {
+    verified = await verifyPayPalWebhookSignature(config, webhookId, headers, parsed);
+  } catch (error) {
+    console.error("PayPal webhook verification failed", error);
+    return errorResponse("Webhook verification failed", 500, origin);
+  }
+  if (!verified) return errorResponse("Invalid PayPal signature", 400, origin);
+
+  const eventKey = `pp_evt:${event.id}`;
+  if ((await env.USED_EVENTS_KV.get(eventKey)) !== null) {
+    return jsonResponse({ received: true, duplicate: true }, 200, origin);
+  }
+
+  if (event.eventType === "PAYMENT.CAPTURE.COMPLETED") {
+    const capture = parseWebhookCapture(event.resource);
+    if (capture && isVictoryPassCapture(capture)) {
+      const marker = await env.PASS_KV.get(`${PAYPAL_ORDER_PREFIX}${capture.orderId}`);
+      if (marker !== null) {
+        const passId = `pass_pp_${capture.orderId}`;
+        const existing = await env.PASS_KV.get(`pass:${passId}`);
+        if (existing === null) {
+          await writePass(passId, createPassRecord(capture.orderId), env);
+        }
+      }
+    }
+  }
+
+  await env.USED_EVENTS_KV.put(eventKey, "1", { expirationTtl: EVENT_TTL_SECONDS });
+  return jsonResponse({ received: true }, 200, origin);
 }
 
 async function handlePassStatus(request: Request, env: Env, origin: string | null): Promise<Response> {
@@ -620,6 +830,18 @@ async function routeApi(
     case "/api/session/exchange":
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
       return handleExchange(request, env, origin);
+
+    case "/api/paypal/create-order":
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
+      return handlePayPalCreateOrder(env, url, origin);
+
+    case "/api/paypal/capture":
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
+      return handlePayPalCapture(request, env, origin);
+
+    case "/api/paypal/webhook":
+      if (request.method !== "POST") return methodNotAllowed("POST", origin);
+      return handlePayPalWebhook(request, env, origin);
 
     case "/api/pass/status":
       if (request.method !== "GET") return methodNotAllowed("GET, OPTIONS", origin);
