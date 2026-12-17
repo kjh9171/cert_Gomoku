@@ -16,22 +16,6 @@ export interface Coordinate {
   col: number;
 }
 
-/** KV record stored under `pass:<passId>`. */
-export interface PassRecord {
-  /** Number of fully unused games left. Decremented when a pass game starts. */
-  remainingGames: number;
-  /** PayPal Order ID that funded this pass (legacy Stripe session IDs are also read). */
-  paymentReference: string;
-  /** Unix seconds. */
-  expiresAt: number;
-  /**
-   * Unix seconds when the currently covered game started, or null.
-   * A game stays covered for ACTIVE_GAME_TTL_SECONDS so the last paid game
-   * remains playable after remainingGames reaches 0.
-   */
-  activeGameStartedAt: number | null;
-}
-
 /** Claims inside the HMAC-SHA256 pass JWT. */
 export interface JwtPassPayload {
   /** Opaque pass id, currently `pass_pp_<paypal order id>`. */
@@ -50,31 +34,14 @@ export interface MoveRequest {
 
 export type GameStatus = "playing" | "player_win" | "ai_win" | "draw";
 
-/** Response of POST /api/move. */
-export interface MoveResponse {
-  status: GameStatus;
-  aiMove: Coordinate | null;
-  hintMove: Coordinate | null;
-  winningLine: Coordinate[] | null;
-  /** True when the current game is covered by a Victory Pass. */
-  passActive: boolean;
-  /** Unused games left after this request (0 when no pass is active). */
-  remainingGames: number;
-}
-
 export interface PassStatusResponse {
   passActive: boolean;
   remainingGames: number;
 }
 
-export interface GameStartRequest {
-  /** Discard an in-progress pass game before starting a new one. */
-  abandon?: boolean;
-}
-
-export interface GameStartResponse {
-  passActive: boolean;
-  remainingGames: number;
+/** One stone in a server-side game session, in play order. */
+export interface SessionMove extends Coordinate {
+  player: 1 | 2;
 }
 
 export interface ExchangeResponse {
@@ -100,6 +67,9 @@ export interface ErrorResponse {
 /** Bindings and configuration available to the Worker. */
 export interface Env {
   ASSETS: Fetcher;
+  /** Authoritative pass and game state (one Durable Object per pass or free game). */
+  GAME_ROOMS: DurableObjectNamespace;
+  /** PayPal order markers plus legacy pass/session records during migration. */
   PASS_KV: KVNamespace;
   USED_EVENTS_KV: KVNamespace;
   JWT_SECRET: string;

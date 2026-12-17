@@ -18,7 +18,16 @@ PAYPAL_ENV = "live"
 # Not a credential: used to scope webhook signature verification.
 PAYPAL_WEBHOOK_ID = "18J19206H5902554V"
 
-# Real namespace IDs are required for deployment. Run:
+# Authoritative game/pass state. One Durable Object per pass or free game.
+[[durable_objects.bindings]]
+name = "GAME_ROOMS"
+class_name = "GameRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameRoom"]
+
+# PayPal order markers and legacy pass records. Run:
 #   npx wrangler login && node scripts/setup-kv.mjs
 [[kv_namespaces]]
 binding = "PASS_KV"

@@ -104,6 +104,9 @@ button {
 }
 
 .pass-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   padding: 7px 15px;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -112,6 +115,20 @@ button {
   font-size: 0.85rem;
   font-weight: 700;
   white-space: nowrap;
+}
+
+.pass-badge::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: #64748b;
+}
+
+.pass-badge.active::before {
+  background: var(--gold);
+  box-shadow: 0 0 8px var(--gold);
 }
 
 .pass-badge.active {
@@ -138,13 +155,14 @@ button {
 }
 
 .board-frame {
+  position: relative;
   width: 100%;
   max-width: 620px;
   padding: 8px;
   border-radius: 18px;
   border: 1px solid rgba(245, 185, 66, 0.35);
   background: linear-gradient(150deg, #2a2114, #151a26 60%);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow), 0 0 44px rgba(245, 185, 66, 0.07);
 }
 
 #boardCanvas {
@@ -388,6 +406,256 @@ button {
   border-color: rgba(248, 113, 113, 0.6);
 }
 
+/* Monetization & interaction --------------------------------------------- */
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.card-head .card-tag {
+  margin-bottom: 0;
+}
+
+.price-pill {
+  padding: 3px 9px;
+  border: 1px solid rgba(245, 185, 66, 0.35);
+  border-radius: 999px;
+  background: rgba(245, 185, 66, 0.16);
+  color: #fcd34d;
+  font-size: 0.72rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.card-title {
+  margin-bottom: 14px;
+  color: var(--muted);
+  font-size: 0.82rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.slot-meter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.35);
+}
+
+.slot-label,
+.slot-count {
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.slots {
+  display: flex;
+  flex: 1;
+  gap: 6px;
+  justify-content: center;
+}
+
+.slot {
+  flex: 1;
+  max-width: 46px;
+  height: 8px;
+  border-radius: 999px;
+  background: #334155;
+  transition: background 0.25s ease, box-shadow 0.25s ease;
+}
+
+.slot.filled {
+  background: linear-gradient(90deg, #f5b942, #fde047);
+  box-shadow: 0 0 8px rgba(245, 185, 66, 0.55);
+}
+
+.board-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  max-width: 620px;
+  flex-wrap: wrap;
+}
+
+.board-footer .status-banner {
+  flex: 1 1 280px;
+}
+
+.status-banner.win {
+  border-color: rgba(245, 185, 66, 0.7);
+  background: rgba(245, 185, 66, 0.12);
+  color: #fde68a;
+}
+
+.status-banner.lose {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.1);
+  color: #fecaca;
+}
+
+.status-banner.draw {
+  border-color: rgba(148, 163, 184, 0.5);
+}
+
+.btn-confirm {
+  padding: 11px 18px;
+  border: none;
+  border-radius: 10px;
+  background: linear-gradient(180deg, #34d399, #10b981);
+  color: #052e16;
+  font-size: 0.9rem;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 8px 22px rgba(16, 185, 129, 0.25);
+  transition: filter 0.15s ease, transform 0.15s ease;
+}
+
+.btn-confirm:hover {
+  filter: brightness(1.05);
+  transform: translateY(-1px);
+}
+
+.btn-trial {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border: 1px dashed rgba(245, 185, 66, 0.6);
+  border-radius: 9px;
+  background: rgba(245, 185, 66, 0.08);
+  color: #fde68a;
+  font-size: 0.85rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-trial:hover:not(:disabled) {
+  border-color: var(--gold);
+  background: rgba(245, 185, 66, 0.14);
+}
+
+.btn-trial:disabled {
+  border-style: solid;
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.trial-count {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(2, 6, 23, 0.4);
+  font-size: 0.74rem;
+}
+
+/* Contextual upsell ------------------------------------------------------ */
+.upsell-toast {
+  position: absolute;
+  left: 18px;
+  right: 18px;
+  bottom: 18px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid rgba(245, 185, 66, 0.7);
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.94);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
+  animation: slideUp 0.24s ease-out;
+}
+
+@keyframes slideUp {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.upsell-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 0.82rem;
+}
+
+.upsell-text strong {
+  color: #fde68a;
+  font-size: 0.88rem;
+}
+
+.upsell-text span {
+  color: #cbd5e1;
+  line-height: 1.35;
+}
+
+.upsell-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-gold-sm {
+  padding: 8px 12px;
+  border: none;
+  border-radius: 8px;
+  background: linear-gradient(180deg, #f7c65a, var(--gold-strong));
+  color: #171204;
+  font-size: 0.8rem;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.btn-gold-sm:hover {
+  filter: brightness(1.06);
+}
+
+.btn-dismiss {
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.btn-dismiss:hover {
+  border-color: #64748b;
+  color: var(--text);
+}
+
+.hidden {
+  display: none !important;
+}
+
 /* Responsive ------------------------------------------------------------ */
 @media (max-width: 900px) {
   .stage {
@@ -428,6 +696,27 @@ button {
 
   .card {
     padding: 16px;
+  }
+
+  .board-footer {
+    flex-direction: column;
+  }
+
+  .board-footer .status-banner,
+  .btn-confirm {
+    width: 100%;
+  }
+
+  .upsell-toast {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .upsell-actions {
+    justify-content: flex-end;
   }
 
   .footer {

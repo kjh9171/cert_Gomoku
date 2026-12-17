@@ -9,7 +9,15 @@ const EMPTY = 0;
 const PLAYER = 1;
 const AI = 2;
 const TOKEN_KEY = "gomoku_pass_token";
+const TRIAL_KEY = "gomoku_free_hint_used";
+const FREE_GAME_KEY = "gomoku_free_game_id";
 const PAD = 44;
+const DIRECTIONS = [
+  [0, 1],
+  [1, 0],
+  [1, 1],
+  [1, -1],
+];
 
 const canvas = document.getElementById("boardCanvas");
 if (!(canvas instanceof HTMLCanvasElement)) {
@@ -29,6 +37,17 @@ const undoBtn = document.getElementById("undoBtn");
 const resetBtn = document.getElementById("resetBtn");
 const buyPaypalBtn = document.getElementById("buyPaypalBtn");
 const toast = document.getElementById("toast");
+const passSlots = Array.from(document.querySelectorAll("#passSlots .slot"));
+const slotCountText = document.getElementById("slotCountText");
+const freeHintBtn = document.getElementById("freeHintBtn");
+const freeHintLabel = document.getElementById("freeHintLabel");
+const freeHintLeftEl = document.getElementById("freeHintLeft");
+const upsellToast = document.getElementById("upsellToast");
+const upsellTitle = document.getElementById("upsellTitle");
+const upsellDesc = document.getElementById("upsellDesc");
+const upsellCtaBtn = document.getElementById("upsellCtaBtn");
+const upsellDismissBtn = document.getElementById("upsellDismissBtn");
+const confirmMoveBtn = document.getElementById("confirmMoveBtn");
 
 if (
   !statusBanner ||
@@ -39,7 +58,18 @@ if (
   !undoBtn ||
   !resetBtn ||
   !buyPaypalBtn ||
-  !toast
+  !toast ||
+  passSlots.length !== 3 ||
+  !slotCountText ||
+  !freeHintBtn ||
+  !freeHintLabel ||
+  !freeHintLeftEl ||
+  !upsellToast ||
+  !upsellTitle ||
+  !upsellDesc ||
+  !upsellCtaBtn ||
+  !upsellDismissBtn ||
+  !confirmMoveBtn
 ) {
   throw new Error("Required UI element is missing");
 }
@@ -61,6 +91,22 @@ let gameGeneration = 0;
 let pulseQueued = false;
 let toastTimer = 0;
 let audioContext = null;
+let pendingPos = null;
+let trialHintMove = null;
+let freeHintLeft = 1;
+let lastPointerType = "mouse";
+let upsellCount = 0;
+let lastUpsellPly = -100;
+let isResetting = false;
+let isBootstrapping = true;
+let gameId = null;
+let ply = 0;
+
+try {
+  freeHintLeft = localStorage.getItem(TRIAL_KEY) === "1" ? 0 : 1;
+} catch {
+  freeHintLeft = 1;
+}
 
 function createBoard() {
   return Array.from({ length: SIZE }, () => Array(SIZE).fill(EMPTY));
@@ -191,8 +237,10 @@ async function getPassStatus() {
 // ---------------------------------------------------------------------------
 // UI helpers
 // ---------------------------------------------------------------------------
-function setStatus(message) {
+function setStatus(message, tone = "") {
   statusBanner.textContent = message;
+  statusBanner.classList.remove("win", "lose", "draw");
+  if (tone) statusBanner.classList.add(tone);
 }
 
 function showToast(message, isError = false) {
@@ -204,13 +252,19 @@ function showToast(message, isError = false) {
 }
 
 function updatePassUI() {
+  const filled = Math.max(0, Math.min(3, remainingGames));
+  passSlots.forEach((slot, index) => {
+    slot.classList.toggle("filled", index < filled);
+  });
+  slotCountText.textContent = passActive && remainingGames === 0 ? "마지막 판" : `${filled}/3`;
+
   if (passActive) {
     passBadge.classList.add("active");
     passBadge.textContent =
       remainingGames > 0 ? `🏆 승리 패스 · 추가 ${remainingGames}판` : "🏆 마지막 패스 게임";
     passCounterText.textContent =
       remainingGames > 0
-        ? `사용 가능: ${remainingGames}판 (힌트 + 무제한 무르기)`
+        ? `미사용 ${remainingGames}판 · 힌트 + 무제한 무르기`
         : "마지막 패스 게임 진행 중";
     undoLeftEl.textContent = "∞";
   } else {
@@ -219,6 +273,230 @@ function updatePassUI() {
     passCounterText.textContent = "보유 패스: 없음";
     undoLeftEl.textContent = freeUndoUsed ? "0" : "1";
   }
+
+  if (passActive) {
+    freeHintBtn.disabled = true;
+    freeHintLabel.textContent = "🏆 패스 활성 · 황금 수 자동 표시";
+    freeHintLeftEl.textContent = "무제한";
+  } else if (freeHintLeft > 0) {
+    freeHintBtn.disabled = gameOver;
+    freeHintLabel.textContent = "✨ 무료 황금 수 맛보기";
+    freeHintLeftEl.textContent = `${freeHintLeft}회`;
+  } else {
+    freeHintBtn.disabled = true;
+    freeHintLabel.textContent = "🔒 맛보기 사용 완료";
+    freeHintLeftEl.textContent = "패스 전용";
+  }
+}
+
+function getStoredFreeGameId() {
+  try {
+    return localStorage.getItem(FREE_GAME_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function storeFreeGameId(id) {
+  try {
+    if (id) localStorage.setItem(FREE_GAME_KEY, id);
+    else localStorage.removeItem(FREE_GAME_KEY);
+  } catch {
+    // Storage disabled: free games simply restart after a reload.
+  }
+}
+
+/** Applies a /api/game/start response from either a pass or a free room. */
+function applyGameStart(data) {
+  passActive = Boolean(data && data.passActive);
+  remainingGames =
+    data && Number.isInteger(data.remainingGames) && data.remainingGames >= 0
+      ? data.remainingGames
+      : 0;
+
+  if (data && typeof data.gameId === "string" && Array.isArray(data.board)) {
+    gameId = data.gameId;
+    ply = Number.isInteger(data.ply) && data.ply >= 0 ? data.ply : 0;
+    board = data.board;
+    history = [];
+    hintMove = null;
+    winningLine = null;
+    gameOver = false;
+    pendingPos = null;
+    trialHintMove = null;
+    freeUndoUsed = data.freeUndoUsed === true;
+    confirmMoveBtn.classList.add("hidden");
+    hideUpsell();
+    storeFreeGameId(passActive ? "" : gameId);
+  } else {
+    gameId = null;
+    ply = 0;
+    if (passActive) storeFreeGameId("");
+  }
+  updatePassUI();
+}
+
+async function requestGame(body, useAuth = true) {
+  const data = await postJson("/api/game/start", body, useAuth);
+  applyGameStart(data);
+  return data;
+}
+
+async function startFreeGame({ resume = true } = {}) {
+  const body = { resume };
+  if (resume) {
+    const stored = getStoredFreeGameId();
+    if (stored) body.gameId = stored;
+  }
+  return requestGame(body, false);
+}
+
+function showUpsell(title, desc) {
+  if (passActive) return;
+  upsellTitle.textContent = title;
+  upsellDesc.textContent = desc;
+  upsellToast.classList.remove("hidden");
+}
+
+function hideUpsell() {
+  upsellToast.classList.add("hidden");
+}
+
+// ---------------------------------------------------------------------------
+// Local heuristics for the free trial hint and contextual upsell
+// ---------------------------------------------------------------------------
+function countRun(row, col, dr, dc, target) {
+  let count = 0;
+  for (let step = 1; step < SIZE; step += 1) {
+    const r = row + dr * step;
+    const c = col + dc * step;
+    if (r < 0 || r >= SIZE || c < 0 || c >= SIZE || board[r][c] !== target) break;
+    count += 1;
+  }
+  return count;
+}
+
+function hasOpenEnd(row, col, dr, dc, target) {
+  for (let step = 1; step < SIZE; step += 1) {
+    const r = row + dr * step;
+    const c = col + dc * step;
+    if (r < 0 || r >= SIZE || c < 0 || c >= SIZE) return false;
+    const value = board[r][c];
+    if (value === target) continue;
+    return value === EMPTY;
+  }
+  return false;
+}
+
+function wouldWinAt(row, col, target) {
+  if (board[row]?.[col] !== EMPTY) return false;
+  for (const [dr, dc] of DIRECTIONS) {
+    const run = 1 + countRun(row, col, dr, dc, target) + countRun(row, col, -dr, -dc, target);
+    if (run >= 5) return true;
+  }
+  return false;
+}
+
+function scorePoint(row, col, target) {
+  let score = 0;
+  for (const [dr, dc] of DIRECTIONS) {
+    const run = 1 + countRun(row, col, dr, dc, target) + countRun(row, col, -dr, -dc, target);
+    const openEnds =
+      (hasOpenEnd(row, col, dr, dc, target) ? 1 : 0) +
+      (hasOpenEnd(row, col, -dr, -dc, target) ? 1 : 0);
+
+    if (run >= 5) score += 1_000_000;
+    else if (run === 4) score += openEnds === 2 ? 50_000 : openEnds === 1 ? 8_000 : 0;
+    else if (run === 3) score += openEnds === 2 ? 4_000 : openEnds === 1 ? 500 : 0;
+    else if (run === 2) score += openEnds === 2 ? 220 : 30;
+    else score += openEnds === 2 ? 8 : 2;
+  }
+  score += Math.max(0, 14 - (Math.abs(row - 7) + Math.abs(col - 7)));
+  return score;
+}
+
+function computeLocalTrialHint() {
+  let best = null;
+  let bestScore = -1;
+  for (let row = 0; row < SIZE; row += 1) {
+    for (let col = 0; col < SIZE; col += 1) {
+      if (board[row][col] !== EMPTY) continue;
+      const score = scorePoint(row, col, PLAYER) * 1.4 + scorePoint(row, col, AI) * 1.1;
+      if (score > bestScore) {
+        bestScore = score;
+        best = { row, col };
+      }
+    }
+  }
+  return best;
+}
+
+function hasNeighbor(row, col, radius) {
+  for (let dr = -radius; dr <= radius; dr += 1) {
+    for (let dc = -radius; dc <= radius; dc += 1) {
+      if (dr === 0 && dc === 0) continue;
+      const r = row + dr;
+      const c = col + dc;
+      if (r < 0 || r >= SIZE || c < 0 || c >= SIZE) continue;
+      if (board[r][c] !== EMPTY) return true;
+    }
+  }
+  return false;
+}
+
+function countWinningPoints(target) {
+  let count = 0;
+  for (let row = 0; row < SIZE; row += 1) {
+    for (let col = 0; col < SIZE; col += 1) {
+      if (board[row][col] === EMPTY && wouldWinAt(row, col, target)) count += 1;
+    }
+  }
+  return count;
+}
+
+function detectAiThreat() {
+  const direct = countWinningPoints(AI);
+  if (direct >= 2) return 3;
+  if (direct === 1) return 2;
+
+  for (let row = 0; row < SIZE; row += 1) {
+    for (let col = 0; col < SIZE; col += 1) {
+      if (board[row][col] !== EMPTY || !hasNeighbor(row, col, 2)) continue;
+      board[row][col] = AI;
+      const followUps = countWinningPoints(AI);
+      board[row][col] = EMPTY;
+      if (followUps >= 2) return 1;
+    }
+  }
+  return 0;
+}
+
+function maybeShowThreatUpsell() {
+  if (passActive || gameOver || history.length < 8) return;
+  if (upsellCount >= 2 || history.length - lastUpsellPly < 8) return;
+
+  const level = detectAiThreat();
+  if (level === 0) return;
+
+  if (level >= 3) {
+    showUpsell(
+      "⚡ AI가 이중 위협을 만들었습니다",
+      "지금 막지 않으면 2수 안에 패배합니다. 황금 수 힌트로 역전하세요.",
+    );
+  } else if (level === 2) {
+    showUpsell(
+      "⚡ AI가 4목을 완성했습니다",
+      "다음 수를 막지 못하면 패배합니다. 승리 패스의 황금 수가 정답을 알려드립니다.",
+    );
+  } else {
+    showUpsell(
+      "⚡ AI가 위협을 키우고 있습니다",
+      "수비가 필요한 순간입니다. 승리 패스로 최적의 수를 확인하세요.",
+    );
+  }
+
+  upsellCount += 1;
+  lastUpsellPly = history.length;
 }
 
 // ---------------------------------------------------------------------------
@@ -302,9 +580,10 @@ function drawBoard(time = performance.now()) {
   }
 
   // Golden hint halo (pulsing).
-  if (passActive && hintToggle.checked && hintMove && !gameOver) {
-    const hx = PAD + hintMove.col * step;
-    const hy = PAD + hintMove.row * step;
+  const activeHint = getActiveHint();
+  if (activeHint && !gameOver) {
+    const hx = PAD + activeHint.col * step;
+    const hy = PAD + activeHint.row * step;
     const pulse = (Math.sin(time / 300) + 1) / 2;
     const radius = step * (0.34 + pulse * 0.16);
 
@@ -331,12 +610,20 @@ function drawBoard(time = performance.now()) {
     queuePulse();
   }
 
-  // Hover preview.
-  if (hoverPos && !gameOver && !isLocked && board[hoverPos.row]?.[hoverPos.col] === EMPTY) {
+  // Hover / touch-confirm preview.
+  const preview = pendingPos ?? hoverPos;
+  if (preview && !gameOver && !isLocked && board[preview.row]?.[preview.col] === EMPTY) {
+    const px = PAD + preview.col * step;
+    const py = PAD + preview.row * step;
     ctx.beginPath();
-    ctx.arc(PAD + hoverPos.col * step, PAD + hoverPos.row * step, step * 0.42, 0, Math.PI * 2);
-    ctx.fillStyle = "rgba(15, 23, 42, 0.3)";
+    ctx.arc(px, py, step * 0.42, 0, Math.PI * 2);
+    ctx.fillStyle = pendingPos ? "rgba(16, 185, 129, 0.45)" : "rgba(15, 23, 42, 0.3)";
     ctx.fill();
+    if (pendingPos) {
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = "#10b981";
+      ctx.stroke();
+    }
   }
 
   // Stones.
@@ -412,8 +699,14 @@ function drawBoard(time = performance.now()) {
   }
 }
 
+function getActiveHint() {
+  if (!hintToggle.checked) return null;
+  if (passActive && hintMove) return hintMove;
+  return trialHintMove;
+}
+
 function shouldPulse() {
-  return passActive && hintToggle.checked && hintMove !== null && !gameOver;
+  return getActiveHint() !== null && !gameOver;
 }
 
 function queuePulse() {
@@ -446,8 +739,44 @@ function getGridCoord(event) {
 }
 
 async function placeStone(coord) {
-  if (gameOver || isLocked) return;
+  if (isBootstrapping || gameOver || isLocked) return;
   if (!coord || board[coord.row]?.[coord.col] !== EMPTY) return;
+
+  const hasPassToken = getToken().length > 0;
+
+  // Lazily create the session if none is loaded yet.
+  if (gameId === null) {
+    try {
+      if (hasPassToken && passActive) {
+        await requestGame({});
+        if (gameId === null && !passActive) {
+          await startFreeGame({ resume: false });
+        }
+      } else {
+        await startFreeGame({ resume: false });
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : "게임을 시작하지 못했습니다.", true);
+      return;
+    }
+    if (gameId === null) {
+      showToast("게임 세션을 시작하지 못했습니다.", true);
+      return;
+    }
+    if (board[coord.row]?.[coord.col] !== EMPTY) {
+      setStatus("이전 게임을 불러왔습니다. 다른 자리에 두세요");
+      drawBoard();
+      return;
+    }
+  }
+
+  const usePassSession = hasPassToken && passActive;
+  const expectedPly = ply;
+
+  pendingPos = null;
+  confirmMoveBtn.classList.add("hidden");
+  trialHintMove = null;
+  hideUpsell();
 
   const generation = gameGeneration;
   isLocked = true;
@@ -456,19 +785,28 @@ async function placeStone(coord) {
   hintMove = null;
   winningLine = null;
   playStoneSound(false);
-  setStatus("AI가 다음 수를 계산 중입니다…");
+  setStatus("서버에서 수를 검증 중입니다…");
   drawBoard();
 
   try {
-    const data = await postJson("/api/move", { board, lastMove: coord });
+    const data = await postJson(
+      "/api/move",
+      { gameId, move: coord, ply: expectedPly },
+      usePassSession,
+    );
     if (generation !== gameGeneration) return;
     applyMoveResponse(data);
   } catch (error) {
     if (generation !== gameGeneration) return;
-    board[coord.row][coord.col] = EMPTY;
-    const last = history[history.length - 1];
-    if (last && last.row === coord.row && last.col === coord.col && last.player === PLAYER) {
-      history.pop();
+    try {
+      if (usePassSession) await requestGame({ resume: true });
+      else await startFreeGame({ resume: true });
+    } catch {
+      board[coord.row][coord.col] = EMPTY;
+      const last = history[history.length - 1];
+      if (last && last.row === coord.row && last.col === coord.col && last.player === PLAYER) {
+        history.pop();
+      }
     }
     showToast(error instanceof Error ? error.message : "요청에 실패했습니다.", true);
     setStatus("다시 시도해 주세요. 흑돌(당신) 차례입니다");
@@ -486,9 +824,24 @@ function applyMoveResponse(data) {
     data && Number.isInteger(data.remainingGames) && data.remainingGames >= 0
       ? data.remainingGames
       : 0;
-  updatePassUI();
+  if (passActive) hideUpsell();
 
-  if (
+  const serverBoard = data && Array.isArray(data.board) ? data.board : null;
+  if (serverBoard) {
+    board = serverBoard;
+    history = [];
+    if (
+      data.playerMove &&
+      Number.isInteger(data.playerMove.row) &&
+      Number.isInteger(data.playerMove.col)
+    ) {
+      history.push({ row: data.playerMove.row, col: data.playerMove.col, player: PLAYER });
+    }
+    if (data.aiMove && Number.isInteger(data.aiMove.row) && Number.isInteger(data.aiMove.col)) {
+      history.push({ row: data.aiMove.row, col: data.aiMove.col, player: AI });
+      playStoneSound(true);
+    }
+  } else if (
     data &&
     data.aiMove &&
     Number.isInteger(data.aiMove.row) &&
@@ -500,24 +853,39 @@ function applyMoveResponse(data) {
     playStoneSound(true);
   }
 
+  if (data && Number.isInteger(data.ply) && data.ply >= 0) ply = data.ply;
+
   hintMove = data && data.hintMove ? data.hintMove : null;
   winningLine = data && Array.isArray(data.winningLine) ? data.winningLine : null;
 
   if (data && data.status === "player_win") {
     gameOver = true;
     playWinSound();
-    setStatus("🎉 축하합니다! 당신이 승리했습니다!");
+    hideUpsell();
+    setStatus("🎉 축하합니다! 당신이 승리했습니다!", "win");
   } else if (data && data.status === "ai_win") {
     gameOver = true;
     playLoseSound();
-    setStatus("AI가 승리했습니다. 승리 패스로 설욕해 보세요!");
+    setStatus("AI가 승리했습니다. 승리 패스로 설욕해 보세요!", "lose");
+    showUpsell(
+      "아깝습니다! 한 수 차이였습니다",
+      "$1.00 승리 패스로 AI 방어력을 낮추고 황금 수 힌트를 받아 다음 판을 가져오세요.",
+    );
   } else if (data && data.status === "draw") {
     gameOver = true;
-    setStatus("무승부입니다!");
+    hideUpsell();
+    setStatus("무승부입니다!", "draw");
   } else {
     setStatus("흑돌(당신) 차례입니다");
+    maybeShowThreatUpsell();
   }
+
+  updatePassUI();
 }
+
+canvas.addEventListener("pointerdown", (event) => {
+  lastPointerType = event.pointerType || "mouse";
+});
 
 canvas.addEventListener("pointermove", (event) => {
   if (event.pointerType === "touch") return;
@@ -531,7 +899,29 @@ canvas.addEventListener("pointerleave", () => {
 });
 
 canvas.addEventListener("click", (event) => {
-  void placeStone(getGridCoord(event));
+  const coord = getGridCoord(event);
+  if (!coord || gameOver || isLocked || board[coord.row][coord.col] !== EMPTY) return;
+
+  // Touch devices: first tap previews, second tap (or the confirm button) commits.
+  if (lastPointerType === "touch") {
+    if (pendingPos && pendingPos.row === coord.row && pendingPos.col === coord.col) {
+      void placeStone(coord);
+    } else {
+      pendingPos = coord;
+      confirmMoveBtn.classList.remove("hidden");
+      setStatus(
+        `(${coord.row + 1}, ${coord.col + 1})에 착수할까요? 한 번 더 탭하거나 버튼을 누르세요`,
+      );
+      drawBoard();
+    }
+    return;
+  }
+
+  void placeStone(coord);
+});
+
+confirmMoveBtn.addEventListener("click", () => {
+  if (pendingPos) void placeStone(pendingPos);
 });
 
 canvas.addEventListener("keydown", (event) => {
@@ -556,60 +946,91 @@ canvas.addEventListener("keydown", (event) => {
 // ---------------------------------------------------------------------------
 // Undo / reset / purchase
 // ---------------------------------------------------------------------------
-function undoMove() {
-  if (isLocked || gameOver || history.length === 0) return;
+async function undoMove() {
+  if (isBootstrapping || isLocked || gameOver || gameId === null) return;
+  if (ply === 0 && history.length === 0) return;
   if (!passActive && freeUndoUsed) {
     showToast("일반 모드에서는 무르기를 1회만 사용할 수 있습니다. 승리 패스를 구매하면 무제한입니다!");
     return;
   }
 
-  const last = history[history.length - 1];
-  if (!last) return;
+  pendingPos = null;
+  confirmMoveBtn.classList.add("hidden");
+  trialHintMove = null;
+  hideUpsell();
+  isLocked = true;
 
-  if (last.player === AI) {
-    board[last.row][last.col] = EMPTY;
-    history.pop();
-    const previous = history[history.length - 1];
-    if (previous && previous.player === PLAYER) {
-      board[previous.row][previous.col] = EMPTY;
-      history.pop();
-    }
-  } else {
-    board[last.row][last.col] = EMPTY;
-    history.pop();
+  try {
+    const data = await postJson("/api/game/undo", { gameId }, passActive);
+    if (data && Array.isArray(data.board)) board = data.board;
+    if (data && Number.isInteger(data.ply) && data.ply >= 0) ply = data.ply;
+    if (data && typeof data.freeUndoUsed === "boolean") freeUndoUsed = data.freeUndoUsed;
+    else if (!passActive) freeUndoUsed = true;
+    history = [];
+    hintMove = null;
+    winningLine = null;
+    setStatus("무르기 완료. 흑돌(당신) 차례입니다");
+    updatePassUI();
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : "무르기에 실패했습니다.", true);
+  } finally {
+    isLocked = false;
+    drawBoard();
   }
-
-  if (!passActive) freeUndoUsed = true;
-  hintMove = null;
-  winningLine = null;
-  setStatus("흑돌(당신) 차례입니다");
-  updatePassUI();
-  drawBoard();
 }
 
 async function resetGame() {
+  if (isBootstrapping || isResetting) return;
+
+  const wasGameOver = gameOver;
+  const hadMoves = ply > 0 || history.length > 0;
+
+  if (passActive && !wasGameOver && gameId && hadMoves) {
+    const message =
+      remainingGames > 0
+        ? "진행 중인 패스 게임을 포기하고 새 게임을 시작할까요?\n새 게임에 승리 패스 1판이 사용됩니다."
+        : "마지막 패스 게임을 포기하고 새 게임을 시작할까요?\n남은 패스가 없어 일반 모드로 진행됩니다.";
+    if (!window.confirm(message)) return;
+  }
+
   gameGeneration += 1;
   board = createBoard();
   history = [];
   hoverPos = null;
   hintMove = null;
+  trialHintMove = null;
+  pendingPos = null;
   winningLine = null;
   gameOver = false;
   isLocked = false;
   freeUndoUsed = false;
+  upsellCount = 0;
+  lastUpsellPly = -100;
+  confirmMoveBtn.classList.add("hidden");
+  hideUpsell();
   setStatus("새 게임! 흑돌(당신) 차례입니다");
   updatePassUI();
   drawBoard();
 
-  if (getToken()) {
-    try {
-      const data = await postJson("/api/game/start", {});
-      passActive = Boolean(data.passActive);
-      remainingGames = Number.isInteger(data.remainingGames) ? data.remainingGames : 0;
-      updatePassUI();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : "패스 상태를 확인하지 못했습니다.", true);
+  isResetting = true;
+  resetBtn.disabled = true;
+  try {
+    if (passActive) {
+      if (gameId && (wasGameOver || hadMoves)) {
+        const data = await requestGame({ abandon: true });
+        if (!data.gameId && !data.passActive) {
+          await startFreeGame({ resume: false });
+        }
+      }
+      // No session yet (or no moves): keep the pass and let the first move consume it.
+    } else {
+      await startFreeGame({ resume: false });
     }
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : "게임을 시작하지 못했습니다.", true);
+  } finally {
+    isResetting = false;
+    resetBtn.disabled = false;
   }
 }
 
@@ -640,12 +1061,10 @@ async function applyPassToken(data) {
   updatePassUI();
 
   try {
-    const started = await postJson("/api/game/start", {});
-    passActive = Boolean(started.passActive);
-    remainingGames = Number.isInteger(started.remainingGames) ? started.remainingGames : 0;
-    updatePassUI();
+    await requestGame({});
   } catch {
-    // The first /api/move will lazily cover the game instead.
+    // The first /api/move will lazily start the pass game instead.
+    updatePassUI();
   }
   return true;
 }
@@ -656,6 +1075,26 @@ resetBtn.addEventListener("click", () => {
 });
 buyPaypalBtn.addEventListener("click", () => {
   void buyWithPayPal();
+});
+upsellCtaBtn.addEventListener("click", () => {
+  void buyWithPayPal();
+});
+upsellDismissBtn.addEventListener("click", hideUpsell);
+freeHintBtn.addEventListener("click", () => {
+  if (passActive || freeHintLeft <= 0 || gameOver) return;
+  const hint = computeLocalTrialHint();
+  if (!hint) return;
+
+  trialHintMove = hint;
+  freeHintLeft = 0;
+  try {
+    localStorage.setItem(TRIAL_KEY, "1");
+  } catch {
+    // Storage disabled: the trial still lasts for this page view.
+  }
+  updatePassUI();
+  setStatus("✨ 무료 맛보기 황금 수가 표시되었습니다. 이 수를 두어 보세요!");
+  drawBoard();
 });
 hintToggle.addEventListener("change", () => {
   drawBoard();
@@ -690,21 +1129,41 @@ async function initSession() {
       setStatus("PayPal 결제를 확인하지 못했습니다. 다시 시도해 주세요.");
     }
     window.history.replaceState({}, "", "/");
-  } else if (paypalCanceled) {
+    isBootstrapping = false;
+    updatePassUI();
+    drawBoard();
+    return;
+  }
+
+  if (paypalCanceled) {
     showToast("PayPal 결제가 취소되었습니다.");
     window.history.replaceState({}, "", "/");
-  } else if (getToken()) {
-    try {
+  }
+
+  try {
+    if (getToken()) {
       const data = await getPassStatus();
       if (data) {
         passActive = Boolean(data.passActive);
         remainingGames = Number.isInteger(data.remainingGames) ? data.remainingGames : 0;
       }
-    } catch {
-      // Offline or expired token: keep playing in normal mode.
+      if (data && data.passActive) {
+        const resumed = await requestGame({ resume: true });
+        if (resumed && resumed.gameId) {
+          setStatus("이전 패스 게임을 이어갑니다. 흑돌(당신) 차례입니다");
+        }
+      } else {
+        await startFreeGame({ resume: true });
+      }
+    } else {
+      await startFreeGame({ resume: true });
     }
+  } catch (error) {
+    // Offline or expired token: the first move will retry the session start.
+    showToast(error instanceof Error ? error.message : "게임을 불러오지 못했습니다.", true);
   }
 
+  isBootstrapping = false;
   updatePassUI();
   drawBoard();
 }

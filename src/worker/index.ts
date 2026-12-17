@@ -2,15 +2,10 @@
  * Cloudflare Worker API for Gomoku Victory Pass.
  *
  * Routes under /api/* are handled here; everything else falls through to
- * Static Assets (public/). All paid-feature decisions (AI difficulty, hints,
- * pass balance) are made server-side from the signed JWT + KV record.
+ * Static Assets (public/). All mutable game and pass state lives in the
+ * GameRoom Durable Object, so consume/move/undo transitions are serialized
+ * and the board is always server-authoritative.
  */
-import {
-  checkWin,
-  computeAiAndHint,
-  isBoardFull,
-  validateMovePayload,
-} from "./gomokuEngine";
 import { signPassToken, verifyPassToken } from "./jwt";
 import {
   capturePayPalOrder,
@@ -27,32 +22,19 @@ import type {
   Env,
   ErrorResponse,
   ExchangeResponse,
-  GameStartResponse,
-  MoveResponse,
-  PassRecord,
   PassStatusResponse,
   PayPalCreateOrderResponse,
 } from "./types";
 
-const PASS_TTL_SECONDS = 60 * 60 * 24 * 7;
-const ACTIVE_GAME_TTL_SECONDS = 60 * 60 * 6;
+export { GameRoom } from "./gameRoom";
+
 const EVENT_TTL_SECONDS = 60 * 60 * 24 * 7;
-const GAMES_PER_PASS = 3;
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_WEBHOOK_BYTES = 256 * 1024;
 const PAYPAL_ORDER_ID_PATTERN = /^[A-Z0-9]{8,40}$/i;
 const PAYPAL_ORDER_PREFIX = "pp_order:";
 const PAYPAL_ORDER_TTL_SECONDS = 60 * 60 * 2;
-
-interface ResolvedPass {
-  passId: string;
-  record: PassRecord;
-}
-
-interface Coverage {
-  record: PassRecord;
-  covered: boolean;
-}
+const GAME_ID_PATTERN = /^[a-f0-9]{32}$/;
 
 interface CorsResult {
   origin: string | null;
@@ -63,6 +45,11 @@ interface PayPalOrderMarker {
   origin: string;
   createdAt: number;
   amountCents: number;
+}
+
+interface RoomResult {
+  status: number;
+  data: unknown;
 }
 
 class HttpError extends Error {
@@ -229,101 +216,41 @@ async function readOptionalJsonBody(request: Request): Promise<unknown> {
 }
 
 // ---------------------------------------------------------------------------
-// Pass state (KV)
+// Durable Object access
 // ---------------------------------------------------------------------------
 
-function parsePassRecord(raw: string): PassRecord | null {
-  let value: unknown;
+function passRoomStub(env: Env, passId: string): DurableObjectStub {
+  return env.GAME_ROOMS.get(env.GAME_ROOMS.idFromName(`pass:${passId}`));
+}
+
+function freeRoomStub(env: Env, gameId: string): DurableObjectStub {
+  return env.GAME_ROOMS.get(env.GAME_ROOMS.idFromName(`free:${gameId}`));
+}
+
+async function callRoom(
+  stub: DurableObjectStub,
+  path: string,
+  payload: unknown,
+): Promise<RoomResult> {
+  const response = await stub.fetch(`https://room${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload ?? {}),
+  });
+  let data: unknown = null;
   try {
-    value = JSON.parse(raw) as unknown;
+    data = await response.json();
   } catch {
-    return null;
+    data = null;
   }
-  if (!isRecord(value)) return null;
-
-  const { remainingGames, paymentReference, stripeSessionId, expiresAt, activeGameStartedAt } =
-    value;
-  if (
-    typeof remainingGames !== "number" ||
-    !Number.isInteger(remainingGames) ||
-    remainingGames < 0 ||
-    remainingGames > GAMES_PER_PASS
-  ) {
-    return null;
-  }
-  // `stripeSessionId` is the legacy field name from the Stripe-only version; accept it for existing records.
-  const reference =
-    typeof paymentReference === "string"
-      ? paymentReference
-      : typeof stripeSessionId === "string"
-        ? stripeSessionId
-        : null;
-  if (!reference || reference.length === 0) return null;
-  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null;
-
-  let active: number | null = null;
-  if (activeGameStartedAt !== undefined && activeGameStartedAt !== null) {
-    if (typeof activeGameStartedAt !== "number" || !Number.isFinite(activeGameStartedAt)) {
-      return null;
-    }
-    active = activeGameStartedAt;
-  }
-
-  return {
-    remainingGames,
-    paymentReference: reference,
-    expiresAt: Math.floor(expiresAt),
-    activeGameStartedAt: active === null ? null : Math.floor(active),
-  };
+  return { status: response.status, data };
 }
 
-function createPassRecord(paymentReference: string, now = nowSeconds()): PassRecord {
-  return {
-    remainingGames: GAMES_PER_PASS,
-    paymentReference,
-    expiresAt: now + PASS_TTL_SECONDS,
-    activeGameStartedAt: null,
-  };
+function roomResponse(result: RoomResult, origin: string | null): Response {
+  return jsonResponse(result.data ?? { error: "Empty room response" }, result.status, origin);
 }
 
-/**
- * Intentionally no expirationTtl: an expired record must stay visible so a
- * paid checkout cannot be exchanged for a fresh pass after expiry.
- * Expiry is enforced from PassRecord.expiresAt.
- */
-async function writePass(passId: string, record: PassRecord, env: Env): Promise<void> {
-  await env.PASS_KV.put(`pass:${passId}`, JSON.stringify(record));
-}
-
-async function issuePassToken(passId: string, record: PassRecord, env: Env): Promise<string> {
-  const ttl = Math.max(60, record.expiresAt - nowSeconds());
-  return signPassToken(passId, env.JWT_SECRET, ttl);
-}
-
-function parsePayPalOrderMarker(raw: string): PayPalOrderMarker | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(raw) as unknown;
-  } catch {
-    return null;
-  }
-  if (!isRecord(value)) return null;
-  const { origin, createdAt, amountCents } = value;
-  if (typeof origin !== "string" || origin.length === 0) return null;
-  if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) return null;
-  if (amountCents !== 100) return null;
-  return { origin, createdAt: Math.floor(createdAt), amountCents };
-}
-
-function isActiveGame(record: PassRecord, now: number): boolean {
-  const startedAt = record.activeGameStartedAt;
-  if (startedAt === null) return false;
-  if (startedAt > now + 60) return false; // reject clock-skewed/future markers
-  return now - startedAt < ACTIVE_GAME_TTL_SECONDS;
-}
-
-/** Returns the pass when the bearer token is valid and the KV record is live. */
-async function resolvePass(request: Request, env: Env): Promise<ResolvedPass | null> {
+async function resolvePassId(request: Request, env: Env): Promise<string | null> {
   const authorization = request.headers.get("Authorization");
   if (!authorization) return null;
 
@@ -332,60 +259,74 @@ async function resolvePass(request: Request, env: Env): Promise<ResolvedPass | n
   if (!token) return null;
 
   const payload = await verifyPassToken(token, env.JWT_SECRET);
-  if (!payload) return null;
+  return payload ? payload.passId : null;
+}
 
-  const raw = await env.PASS_KV.get(`pass:${payload.passId}`);
-  if (raw === null) return null;
-
-  const record = parsePassRecord(raw);
-  if (!record || record.expiresAt <= nowSeconds()) return null;
-
-  return { passId: payload.passId, record };
+async function issuePassToken(passId: string, expiresAt: number, env: Env): Promise<string> {
+  const ttl = Math.max(60, expiresAt - nowSeconds());
+  return signPassToken(passId, env.JWT_SECRET, ttl);
 }
 
 /**
- * Makes sure one paid game is covered. A game is consumed on first use and
- * stays covered for ACTIVE_GAME_TTL_SECONDS, so the third game still works
- * after remainingGames reaches 0.
+ * Returns the pass Durable Object, migrating a legacy KV pass/session record
+ * once. KV is only a migration source now; the Durable Object is authoritative.
  */
-async function ensureCoveredGame(
-  pass: ResolvedPass,
-  env: Env,
-  abandonActive: boolean,
-): Promise<Coverage> {
-  const now = nowSeconds();
-  let record = pass.record;
+const importedPassIds = new Set<string>();
 
-  if (abandonActive && record.activeGameStartedAt !== null) {
-    record = { ...record, activeGameStartedAt: null };
-    await writePass(pass.passId, record, env);
+async function getPassRoom(passId: string, env: Env): Promise<DurableObjectStub> {
+  const stub = passRoomStub(env, passId);
+  if (importedPassIds.has(passId)) return stub;
+
+  const raw = await env.PASS_KV.get(`pass:${passId}`);
+  if (raw === null) {
+    importedPassIds.add(passId);
+    return stub;
   }
 
-  if (isActiveGame(record, now)) {
-    return { record, covered: true };
-  }
-
-  if (record.remainingGames > 0) {
-    record = {
-      ...record,
-      remainingGames: record.remainingGames - 1,
-      activeGameStartedAt: now,
-    };
-    await writePass(pass.passId, record, env);
-    return { record, covered: true };
-  }
-
-  return { record, covered: false };
-}
-
-async function endCoveredGame(pass: ResolvedPass, record: PassRecord, env: Env): Promise<void> {
-  if (record.activeGameStartedAt === null) return;
+  let record: unknown;
   try {
-    await writePass(pass.passId, { ...record, activeGameStartedAt: null }, env);
-  } catch (error) {
-    // The game result is already decided; do not fail the response for cleanup.
-    console.error("Failed to clear active pass game", error);
+    record = JSON.parse(raw) as unknown;
+  } catch {
+    return stub;
   }
+
+  let legacyGame: unknown = null;
+  const legacyGameId =
+    isRecord(record) && typeof record.activeGameId === "string" && GAME_ID_PATTERN.test(record.activeGameId)
+      ? record.activeGameId
+      : null;
+  if (legacyGameId) {
+    const gameRaw = await env.PASS_KV.get(`game:${legacyGameId}`);
+    if (gameRaw !== null) {
+      try {
+        legacyGame = JSON.parse(gameRaw) as unknown;
+      } catch {
+        legacyGame = null;
+      }
+    }
+  }
+
+  const imported = await callRoom(stub, "/pass/import", {
+    passId,
+    record,
+    game: legacyGame,
+  });
+  if (imported.status === 200) {
+    importedPassIds.add(passId);
+    try {
+      await env.PASS_KV.delete(`pass:${passId}`);
+    } catch {
+      // The import is idempotent; a failed delete only retries next time.
+    }
+    if (legacyGameId) {
+      try {
+        await env.PASS_KV.delete(`game:${legacyGameId}`);
+      } catch {
+        // Same as above.
+      }
+    }
+  }
+  return stub;
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +342,21 @@ function getPayPalConfig(env: Env): PayPalConfig | null {
     clientSecret,
     apiBase: resolvePayPalApiBase(env.PAYPAL_ENV, env.PAYPAL_API_BASE),
   };
+}
+
+function parsePayPalOrderMarker(raw: string): PayPalOrderMarker | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+  if (!isRecord(value)) return null;
+  const { origin, createdAt, amountCents } = value;
+  if (typeof origin !== "string" || origin.length === 0) return null;
+  if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) return null;
+  if (amountCents !== 100) return null;
+  return { origin, createdAt: Math.floor(createdAt), amountCents };
 }
 
 async function handlePayPalCreateOrder(
@@ -450,18 +406,21 @@ async function handlePayPalCapture(
 
   const orderId = payload.orderId;
   const passId = `pass_pp_${orderId}`;
-  const now = nowSeconds();
-  const raw = await env.PASS_KV.get(`pass:${passId}`);
-  let record: PassRecord | null = raw === null ? null : parsePassRecord(raw);
-  if (raw !== null && record === null) {
-    return errorResponse("Pass record is corrupted", 500, origin);
-  }
+  const stub = await getPassRoom(passId, env);
 
-  // Capture is idempotent: a retry returns a fresh token for the same pass.
-  if (record !== null) {
-    if (record.expiresAt <= now) return errorResponse("Victory Pass has expired", 410, origin);
-    const token = await issuePassToken(passId, record, env);
-    const body: ExchangeResponse = { token, remainingGames: record.remainingGames };
+  // Idempotent path: capture or a verified webhook already created the pass.
+  const info = await callRoom(stub, "/pass/info", { passId });
+  if (info.status === 200 && isRecord(info.data) && info.data.exists === true) {
+    const expiresAt = info.data.expiresAt;
+    const remainingGames = info.data.remainingGames;
+    if (typeof expiresAt !== "number" || expiresAt <= nowSeconds()) {
+      return errorResponse("Victory Pass has expired", 410, origin);
+    }
+    const token = await issuePassToken(passId, expiresAt, env);
+    const body: ExchangeResponse = {
+      token,
+      remainingGames: typeof remainingGames === "number" ? remainingGames : 0,
+    };
     return jsonResponse(body, 200, origin);
   }
 
@@ -485,11 +444,27 @@ async function handlePayPalCapture(
     return errorResponse("Payment amount does not match", 402, origin);
   }
 
-  record = createPassRecord(orderId, now);
-  await writePass(passId, record, env);
+  const created = await callRoom(stub, "/pass/create", {
+    passId,
+    paymentReference: orderId,
+  });
+  if (created.status !== 200 || !isRecord(created.data)) {
+    return errorResponse("Unable to store Victory Pass", 502, origin);
+  }
+  if (created.data.expired === true) {
+    return errorResponse("Victory Pass has expired", 410, origin);
+  }
+  const expiresAt = created.data.expiresAt;
+  const remainingGames = created.data.remainingGames;
+  if (typeof expiresAt !== "number") {
+    return errorResponse("Unable to store Victory Pass", 502, origin);
+  }
 
-  const token = await issuePassToken(passId, record, env);
-  const body: ExchangeResponse = { token, remainingGames: record.remainingGames };
+  const token = await issuePassToken(passId, expiresAt, env);
+  const body: ExchangeResponse = {
+    token,
+    remainingGames: typeof remainingGames === "number" ? remainingGames : 0,
+  };
   return jsonResponse(body, 200, origin);
 }
 
@@ -542,10 +517,11 @@ async function handlePayPalWebhook(
       const marker = await env.PASS_KV.get(`${PAYPAL_ORDER_PREFIX}${capture.orderId}`);
       if (marker !== null) {
         const passId = `pass_pp_${capture.orderId}`;
-        const existing = await env.PASS_KV.get(`pass:${passId}`);
-        if (existing === null) {
-          await writePass(passId, createPassRecord(capture.orderId), env);
-        }
+        const stub = await getPassRoom(passId, env);
+        await callRoom(stub, "/pass/create", {
+          passId,
+          paymentReference: capture.orderId,
+        });
       }
     }
   }
@@ -554,111 +530,111 @@ async function handlePayPalWebhook(
   return jsonResponse({ received: true }, 200, origin);
 }
 
-async function handlePassStatus(request: Request, env: Env, origin: string | null): Promise<Response> {
-  const pass = await resolvePass(request, env);
-  const now = nowSeconds();
-  const record = pass?.record ?? null;
-  const active =
-    record !== null && (record.remainingGames > 0 || isActiveGame(record, now));
+async function handlePassStatus(
+  request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
+  const passId = await resolvePassId(request, env);
+  if (!passId) {
+    const body: PassStatusResponse = { passActive: false, remainingGames: 0 };
+    return jsonResponse(body, 200, origin);
+  }
+
+  const stub = await getPassRoom(passId, env);
+  const result = await callRoom(stub, "/pass/status", { passId });
+  if (result.status !== 200 || !isRecord(result.data)) {
+    return errorResponse("Unable to read pass status", 502, origin);
+  }
   const body: PassStatusResponse = {
-    passActive: active,
-    remainingGames: record?.remainingGames ?? 0,
+    passActive: result.data.passActive === true,
+    remainingGames:
+      typeof result.data.remainingGames === "number" ? result.data.remainingGames : 0,
   };
   return jsonResponse(body, 200, origin);
 }
 
-async function handleGameStart(request: Request, env: Env, origin: string | null): Promise<Response> {
+async function handleGameStart(
+  request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
   const payload = await readOptionalJsonBody(request);
   const abandon = isRecord(payload) && payload.abandon === true;
+  const resume = isRecord(payload) && payload.resume === true;
+  const passId = await resolvePassId(request, env);
 
-  const pass = await resolvePass(request, env);
-  if (!pass) {
-    const body: GameStartResponse = { passActive: false, remainingGames: 0 };
-    return jsonResponse(body, 200, origin);
+  if (passId) {
+    const stub = await getPassRoom(passId, env);
+    const result = await callRoom(stub, "/pass/start", { passId, abandon, resume });
+    return roomResponse(result, origin);
   }
 
-  const coverage = await ensureCoveredGame(pass, env, abandon);
-  const body: GameStartResponse = {
-    passActive: coverage.covered,
-    remainingGames: coverage.record.remainingGames,
-  };
-  return jsonResponse(body, 200, origin);
+  const requestedGameId =
+    isRecord(payload) && typeof payload.gameId === "string" && GAME_ID_PATTERN.test(payload.gameId)
+      ? payload.gameId
+      : crypto.randomUUID().replace(/-/g, "");
+  const stub = freeRoomStub(env, requestedGameId);
+  const result = await callRoom(stub, "/free/start", {
+    gameId: requestedGameId,
+    resume,
+  });
+  return roomResponse(result, origin);
 }
 
-async function handleMove(request: Request, env: Env, origin: string | null): Promise<Response> {
+async function handleMove(
+  request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
   const payload = await readJsonBody(request);
-  const validation = validateMovePayload(payload);
-  if (!validation.valid) {
-    return errorResponse(validation.error, 400, origin);
+  if (!isRecord(payload) || typeof payload.gameId !== "string" || !GAME_ID_PATTERN.test(payload.gameId)) {
+    return errorResponse("Invalid gameId", 400, origin);
   }
-  const { board, lastMove } = validation.move;
+  const gameId = payload.gameId;
+  const passId = await resolvePassId(request, env);
 
-  const pass = await resolvePass(request, env);
-  const coverage = pass ? await ensureCoveredGame(pass, env, false) : null;
-  const covered = coverage?.covered === true;
-  const remainingGames = coverage?.record.remainingGames ?? 0;
-
-  const playerWinLine = checkWin(board, lastMove.row, lastMove.col, 1);
-  if (playerWinLine) {
-    if (pass && coverage) await endCoveredGame(pass, coverage.record, env);
-    const body: MoveResponse = {
-      status: "player_win",
-      aiMove: null,
-      hintMove: null,
-      winningLine: playerWinLine,
-      passActive: covered,
-      remainingGames,
-    };
-    return jsonResponse(body, 200, origin);
+  if (passId) {
+    const stub = await getPassRoom(passId, env);
+    const result = await callRoom(stub, "/game/move", {
+      passId,
+      gameId,
+      move: payload.move,
+      ply: payload.ply,
+    });
+    return roomResponse(result, origin);
   }
 
-  if (isBoardFull(board)) {
-    if (pass && coverage) await endCoveredGame(pass, coverage.record, env);
-    const body: MoveResponse = {
-      status: "draw",
-      aiMove: null,
-      hintMove: null,
-      winningLine: null,
-      passActive: covered,
-      remainingGames,
-    };
-    return jsonResponse(body, 200, origin);
+  const stub = freeRoomStub(env, gameId);
+  const result = await callRoom(stub, "/game/move", {
+    gameId,
+    move: payload.move,
+    ply: payload.ply,
+  });
+  return roomResponse(result, origin);
+}
+
+async function handleGameUndo(
+  request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
+  const payload = await readJsonBody(request);
+  if (!isRecord(payload) || typeof payload.gameId !== "string" || !GAME_ID_PATTERN.test(payload.gameId)) {
+    return errorResponse("Invalid gameId", 400, origin);
+  }
+  const gameId = payload.gameId;
+  const passId = await resolvePassId(request, env);
+
+  if (passId) {
+    const stub = await getPassRoom(passId, env);
+    const result = await callRoom(stub, "/game/undo", { passId, gameId });
+    return roomResponse(result, origin);
   }
 
-  const { aiMove, hintMove } = computeAiAndHint(board, covered);
-  if (aiMove === null || board[aiMove.row]?.[aiMove.col] !== 0) {
-    return errorResponse("AI could not produce a legal move", 500, origin);
-  }
-  board[aiMove.row]![aiMove.col] = 2;
-
-  const aiWinLine = checkWin(board, aiMove.row, aiMove.col, 2);
-  if (aiWinLine) {
-    if (pass && coverage) await endCoveredGame(pass, coverage.record, env);
-    const body: MoveResponse = {
-      status: "ai_win",
-      aiMove,
-      hintMove: null,
-      winningLine: aiWinLine,
-      passActive: covered,
-      remainingGames,
-    };
-    return jsonResponse(body, 200, origin);
-  }
-
-  const status = isBoardFull(board) ? "draw" : "playing";
-  if (status === "draw" && pass && coverage) {
-    await endCoveredGame(pass, coverage.record, env);
-  }
-
-  const body: MoveResponse = {
-    status,
-    aiMove,
-    hintMove: covered ? hintMove : null,
-    winningLine: null,
-    passActive: covered,
-    remainingGames,
-  };
-  return jsonResponse(body, 200, origin);
+  const stub = freeRoomStub(env, gameId);
+  const result = await callRoom(stub, "/game/undo", { gameId });
+  return roomResponse(result, origin);
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +667,10 @@ async function routeApi(
     case "/api/game/start":
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
       return handleGameStart(request, env, origin);
+
+    case "/api/game/undo":
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
+      return handleGameUndo(request, env, origin);
 
     case "/api/move":
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);

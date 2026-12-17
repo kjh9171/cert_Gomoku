@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 
 const BASE_URL = process.env.BASE_URL ?? "http://127.0.0.1:8787";
-const SIZE = 15;
+const GAME_ID_PATTERN = /^[a-f0-9]{32}$/;
 
 // ---------------------------------------------------------------------------
 // Mock PayPal API
@@ -108,25 +108,6 @@ await new Promise((resolve) => paypalMock.listen(8901, "127.0.0.1", resolve));
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-function emptyBoard() {
-  return Array.from({ length: SIZE }, () => Array(SIZE).fill(0));
-}
-
-function put(board, row, col, value) {
-  board[row][col] = value;
-  return board;
-}
-
-/** Player has an open four on row 7 (cols 4-7); AI has three scattered stones. */
-function openFourBoard() {
-  const board = emptyBoard();
-  for (const col of [4, 5, 6, 7]) put(board, 7, col, 1);
-  put(board, 0, 0, 2);
-  put(board, 0, 2, 2);
-  put(board, 0, 4, 2);
-  return board;
-}
-
 async function jsonFetch(path, options = {}) {
   const response = await fetch(`${BASE_URL}${path}`, options);
   let body = null;
@@ -136,6 +117,10 @@ async function jsonFetch(path, options = {}) {
     body = null;
   }
   return { response, body };
+}
+
+function jsonHeaders(extra = {}) {
+  return { "Content-Type": "application/json", ...extra };
 }
 
 const results = [];
@@ -155,84 +140,106 @@ function pass(name) {
   pass("static index.html is served (PayPal only)");
 }
 
-// 2. Normal mode: no hint, AI blocks -----------------------------------------
+// 2. Free game is server-authoritative ---------------------------------------
+let freeGameId = "";
 {
-  const { response, body } = await jsonFetch("/api/move", {
+  const started = await jsonFetch("/api/game/start", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ board: openFourBoard(), lastMove: { row: 7, col: 7 } }),
+    headers: jsonHeaders(),
+    body: "{}",
   });
-  assert.equal(response.status, 200);
-  assert.equal(body.hintMove, null);
-  assert.equal(body.passActive, false);
-  assert.equal(body.aiMove.row, 7);
-  assert.ok(body.aiMove.col === 3 || body.aiMove.col === 8);
-  pass("normal mode: hint null and AI blocks");
+  assert.equal(started.response.status, 200);
+  assert.equal(started.body.passActive, false);
+  assert.match(started.body.gameId, GAME_ID_PATTERN);
+  assert.equal(started.body.ply, 0);
+  assert.equal(started.body.board.length, 15);
+  freeGameId = started.body.gameId;
+
+  const moved = await jsonFetch("/api/move", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ gameId: freeGameId, move: { row: 7, col: 7 }, ply: 0 }),
+  });
+  assert.equal(moved.response.status, 200);
+  assert.equal(moved.body.board[7][7], 1);
+  assert.ok(moved.body.aiMove);
+  assert.equal(moved.body.board[moved.body.aiMove.row][moved.body.aiMove.col], 2);
+  assert.equal(moved.body.hintMove, null);
+  assert.equal(moved.body.ply, 1);
+
+  const replay = await jsonFetch("/api/move", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ gameId: freeGameId, move: { row: 8, col: 8 }, ply: 0 }),
+  });
+  assert.equal(replay.response.status, 409);
+
+  const undone = await jsonFetch("/api/game/undo", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ gameId: freeGameId }),
+  });
+  assert.equal(undone.response.status, 200);
+  assert.equal(undone.body.ply, 0);
+  assert.equal(undone.body.board.flat().filter((cell) => cell !== 0).length, 0);
+  assert.equal(undone.body.freeUndoUsed, true);
+
+  const secondUndo = await jsonFetch("/api/game/undo", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ gameId: freeGameId }),
+  });
+  assert.equal(secondUndo.response.status, 409);
+
+  const resumed = await jsonFetch("/api/game/start", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ resume: true, gameId: freeGameId }),
+  });
+  assert.equal(resumed.body.gameId, freeGameId);
+  assert.equal(resumed.body.freeUndoUsed, true);
+  pass("free game: server board, replay rejection, one undo, resume");
 }
 
-// 3. Malformed and unbalanced payloads --------------------------------------
+// 3. Malformed session payloads ---------------------------------------------
 {
   const malformed = await jsonFetch("/api/move", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders(),
     body: "{not json",
   });
   assert.equal(malformed.response.status, 400);
 
-  const board = put(emptyBoard(), 7, 7, 1);
-  put(board, 7, 8, 2);
-  const unbalanced = await jsonFetch("/api/move", {
+  const missingId = await jsonFetch("/api/move", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ board, lastMove: { row: 7, col: 7 } }),
+    headers: jsonHeaders(),
+    body: JSON.stringify({ move: { row: 7, col: 7 }, ply: 0 }),
   });
-  assert.equal(unbalanced.response.status, 400);
-  pass("malformed JSON and unbalanced board -> 400");
+  assert.equal(missingId.response.status, 400);
+
+  const badCoordinate = await jsonFetch("/api/move", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ gameId: freeGameId, move: { row: -1, col: 0 }, ply: 0 }),
+  });
+  assert.equal(badCoordinate.response.status, 400);
+
+  const stalePly = await jsonFetch("/api/move", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ gameId: freeGameId, move: { row: 7, col: 7 }, ply: 99 }),
+  });
+  assert.equal(stalePly.response.status, 409);
+  pass("malformed gameId, coordinate and stale ply rejected");
 }
 
-// 4. Terminal positions ------------------------------------------------------
-{
-  const board = emptyBoard();
-  for (const col of [3, 4, 5, 6, 7]) put(board, 7, col, 1);
-  for (const col of [0, 1, 2, 3]) put(board, 0, col, 2);
-  const playerWin = await jsonFetch("/api/move", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ board, lastMove: { row: 7, col: 7 } }),
-  });
-  assert.equal(playerWin.body.status, "player_win");
-  assert.equal(playerWin.body.aiMove, null);
-  assert.equal(playerWin.body.hintMove, null);
-  assert.equal(playerWin.body.winningLine.length, 5);
-
-  const aiBoard = emptyBoard();
-  for (const col of [0, 1, 2, 3]) put(aiBoard, 0, col, 2);
-  for (const [row, col] of [
-    [7, 7],
-    [9, 9],
-    [11, 4],
-    [5, 2],
-    [3, 12],
-  ]) {
-    put(aiBoard, row, col, 1);
-  }
-  const aiWin = await jsonFetch("/api/move", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ board: aiBoard, lastMove: { row: 7, col: 7 } }),
-  });
-  assert.equal(aiWin.body.status, "ai_win");
-  assert.deepEqual(aiWin.body.aiMove, { row: 0, col: 4 });
-  pass("player_win and ai_win termination");
-}
-
-// 5. PayPal: create -> capture -> pass ---------------------------------------
+// 4. PayPal: create -> capture -> pass ---------------------------------------
 let paypalOrderId = "";
 let token = "";
 {
   const created = await jsonFetch("/api/paypal/create-order", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders(),
     body: "{}",
   });
   assert.equal(created.response.status, 200);
@@ -241,7 +248,7 @@ let token = "";
 
   const captured = await jsonFetch("/api/paypal/capture", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders(),
     body: JSON.stringify({ orderId: paypalOrderId }),
   });
   assert.equal(captured.response.status, 200);
@@ -250,51 +257,101 @@ let token = "";
   pass("PayPal order creation and capture issue a pass token");
 }
 
-// 6. Game start consumes exactly one game ------------------------------------
+// 5. Pass game: Durable Object session, hint, replay bypass, undo -----------
+let passGameId = "";
 {
-  const auth = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+  const auth = jsonHeaders({ Authorization: `Bearer ${token}` });
   const first = await jsonFetch("/api/game/start", { method: "POST", headers: auth, body: "{}" });
   assert.equal(first.body.passActive, true);
   assert.equal(first.body.remainingGames, 2);
+  assert.match(first.body.gameId, GAME_ID_PATTERN);
+  assert.equal(first.body.ply, 0);
+  passGameId = first.body.gameId;
 
-  const second = await jsonFetch("/api/game/start", { method: "POST", headers: auth, body: "{}" });
-  assert.equal(second.body.remainingGames, 2);
-  pass("game start consumes one game and is idempotent while active");
-}
-
-// 7. Pass mode: golden hint, AI avoids the block -----------------------------
-{
-  const { response, body } = await jsonFetch("/api/move", {
+  const second = await jsonFetch("/api/game/start", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ board: openFourBoard(), lastMove: { row: 7, col: 7 } }),
+    headers: auth,
+    body: "{}",
   });
-  assert.equal(response.status, 200);
-  assert.equal(body.passActive, true);
-  assert.equal(body.remainingGames, 2);
-  assert.ok(body.hintMove);
-  assert.equal(body.hintMove.row, 7);
-  assert.ok(body.hintMove.col === 3 || body.hintMove.col === 8);
-  assert.ok(!(body.aiMove.row === 7 && (body.aiMove.col === 3 || body.aiMove.col === 8)));
-  pass("pass mode: golden hint returned and AI avoids the block");
+  assert.equal(second.body.gameId, passGameId);
+  assert.equal(second.body.remainingGames, 2);
+
+  const moved = await jsonFetch("/api/move", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ gameId: passGameId, move: { row: 7, col: 7 }, ply: 0 }),
+  });
+  assert.equal(moved.response.status, 200);
+  assert.equal(moved.body.passActive, true);
+  assert.equal(moved.body.remainingGames, 2);
+  assert.equal(moved.body.ply, 1);
+  assert.equal(moved.body.board[7][7], 1);
+  assert.ok(moved.body.aiMove);
+  assert.ok(moved.body.hintMove);
+
+  const replay = await jsonFetch("/api/move", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ gameId: passGameId, move: { row: 8, col: 8 }, ply: 0 }),
+  });
+  assert.equal(replay.response.status, 409);
+
+  const boardBypass = await jsonFetch("/api/move", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ board: first.body.board, lastMove: { row: 7, col: 7 } }),
+  });
+  assert.equal(boardBypass.response.status, 400);
+
+  const noAuthUndo = await jsonFetch("/api/game/undo", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ gameId: passGameId }),
+  });
+  assert.notEqual(noAuthUndo.response.status, 200);
+
+  const undone = await jsonFetch("/api/game/undo", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ gameId: passGameId }),
+  });
+  assert.equal(undone.response.status, 200);
+  assert.equal(undone.body.ply, 0);
+  assert.equal(undone.body.board.flat().filter((cell) => cell !== 0).length, 0);
+  pass("pass game: DO session, golden hint, replay/board bypass rejected, undo synced");
 }
 
-// 8. Duplicate capture is idempotent -----------------------------------------
+// 6. Abandoning the active pass game consumes the next game -----------------
+{
+  const auth = jsonHeaders({ Authorization: `Bearer ${token}` });
+  const abandoned = await jsonFetch("/api/game/start", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ abandon: true }),
+  });
+  assert.equal(abandoned.body.passActive, true);
+  assert.equal(abandoned.body.remainingGames, 1);
+  assert.notEqual(abandoned.body.gameId, passGameId);
+  passGameId = abandoned.body.gameId;
+  pass("abandoning an active game consumes the next pass game");
+}
+
+// 7. Duplicate capture is idempotent ----------------------------------------
 {
   const { body } = await jsonFetch("/api/paypal/capture", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders(),
     body: JSON.stringify({ orderId: paypalOrderId }),
   });
-  assert.equal(body.remainingGames, 2);
+  assert.equal(body.remainingGames, 1);
   pass("PayPal capture is idempotent");
 }
 
-// 9. PayPal webhook: verification, idempotency, rejection --------------------
+// 8. PayPal webhook: verification, idempotency, rejection -------------------
 {
   const created = await jsonFetch("/api/paypal/create-order", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders(),
     body: "{}",
   });
   const orderId = created.body.orderId;
@@ -340,7 +397,7 @@ let token = "";
 
   const capture = await jsonFetch("/api/paypal/capture", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: jsonHeaders(),
     body: JSON.stringify({ orderId }),
   });
   assert.equal(capture.response.status, 200);
@@ -348,7 +405,7 @@ let token = "";
   pass("PayPal webhook verifies, is idempotent and rejects bad signatures");
 }
 
-// 10. CORS ------------------------------------------------------------------
+// 9. CORS ------------------------------------------------------------------
 {
   const evil = await fetch(`${BASE_URL}/api/pass/status`, {
     headers: { Origin: "https://evil.example" },
