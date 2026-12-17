@@ -25,6 +25,7 @@ Cloudflare Workers Static Assets 위에서 운영하는 서버리스 웹 앱입�
 │       ├── jwt.ts           # HS256 JWT 발급/검증 (crypto.subtle)
 │       ├── paypal.ts        # PayPal Orders v2, 캡처 검증, Webhook 서명 검증
 │       ├── gomokuEngine.ts  # 5목 판정, 보드 검증, 일반/핸디캡 AI, 황금 수 계산
+│       ├── puzzles.ts       # 데일리 퍼즐 카탈로그와 날짜 기반 회전/대칭 변형
 │       ├── gameRoom.ts      # Durable Object: 패스/무료 게임 상태, 착수·무르기 직렬화
 │       └── index.ts         # API 라우터, DO 라우팅, CORS, PayPal Webhook, 레거시 KV 마이그레이션
 ├── public/
@@ -175,6 +176,7 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 | GET | `/api/pass/status` | Bearer JWT | 패스 활성 여부/잔여 횟수 조회 |
 | POST | `/api/game/start` | Bearer JWT (선택) | DO 게임 세션 시작/재개. `{ "resume": true }`는 소비 없이 재개, `{ "abandon": true }`는 현재 패스 판 포기 |
 | POST | `/api/game/undo` | Bearer JWT (선택) | DO 세션 무르기. 무료는 1회, 패스는 무제한 |
+| POST | `/api/puzzle/start` | — | 오늘의 퍼즐 시드 게임 생성. `{ gameId, board, ply, undoFloor, puzzleDate, puzzleTitle }` |
 | POST | `/api/move` | Bearer JWT (선택) | `gameId` 서버 보드에 1수 적용 → AI 응수 → 승리 판정 → (패스 시) 황금 수 |
 
 모든 모드가 동일한 세션 프로토콜을 사용합니다. 무료 게임은 토큰 없이, 패스 게임은
@@ -257,6 +259,16 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 - 무르기는 패스 게임에서 무제한, 무료 게임에서 1회 제공됩니다.
 - 3판을 모두 쓰면 `/api/paypal/capture`는 410을 반환하며 재지급하지 않습니다.
 
+### 리텐션·수익화 UX
+
+- **연승/티어:** 연승 수에 따라 `입문자 → 중수 → 고수 → 오목왕` 배지가 바뀌고, 최고 기록은 브라우저에 저장됩니다.
+- **데일리 퍼즐:** KST 날짜로 고정된 시드 국면을 `?puzzle=1` 탭에서 플레이합니다. 서버가 보드를 생성하고
+  `undoFloor` 이하로는 무르기를 허용하지 않습니다.
+- **공유 카드:** Canvas로 연승 카드를 생성하고 Web Share API → 클립보드 순으로 공유합니다.
+  URL의 `?challenge=N`으로 친구에게 도전장을 보냅니다.
+- **연승 보호 업셀:** 2연승 이상에서 패배하면 24시간 유효한 연승 복구 제안이 저장되고,
+  승리 패스를 구매하면 연승이 복구됩니다.
+
 ---
 
 ## 6. 알려진 한계 및 운영 강화 포인트
@@ -281,6 +293,8 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
    않습니다. 정기 과금을 원하면 Subscriptions API와 패스 갱신 정책을 별도로 구현해야 합니다.
 7. **Durable Object 비용/지연:** 모든 수와 패스 상태 변경이 DO를 거치므로 KV 단독 구성보다
    지연과 비용이 높습니다. 트래픽이 커지면 DO 요청 수·duration·storage 요금을 모니터링하세요.
+8. **연승/티어는 익명 로컬 표시:** `localStorage` 기반이라 사용자가 값을 수정할 수 있습니다. 현재는
+   보상이나 랭킹에 연결되지 않지만, 유료 보상과 연동하려면 계정·서버 프로필이 필요합니다.
 
 ---
 
@@ -290,10 +304,12 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 | --- | --- |
 | `tsc --noEmit` | ✅ 0 errors |
 | 단위 테스트 (`npm test`) | ✅ 14/14 pass |
-| E2E (`scripts/integration-test.mjs`, `wrangler dev` + PayPal mock) | ✅ 9/9 pass |
+| E2E (`scripts/integration-test.mjs`, `wrangler dev` + PayPal mock) | ✅ 10/10 pass |
 | 무료 게임 세션 | ✅ 서버 보드, 재전송 409, 무르기 1회, 세션 재개 |
 | 패스 게임 세션 | ✅ DO 보드, 황금 수 반환, 보드 주입 400, 무제한 무르기 |
 | 패스 차감 | `abandon` 시 다음 1판 차감, 재개 시 추가 차감 없음 |
+| 데일리 퍼즐 | ✅ 서버 시드 보드, `undoFloor` 이하 무르기 409 |
+| 리텐션 UI | ✅ 티어/연승/최고 기록, 공유 카드, 연승 복구 |
 | 중복 PayPal Webhook | ✅ 200 + `duplicate: true` |
 | 위조 PayPal Webhook 서명 | ✅ 400 |
 | PayPal 주문 → 캡처 → 패스 발급 | ✅ mock API로 검증 |

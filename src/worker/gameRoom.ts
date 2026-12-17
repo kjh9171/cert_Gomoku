@@ -34,6 +34,8 @@ interface GameState {
   board: BoardState;
   ply: number;
   moves: SessionMove[];
+  /** Seeded moves (daily puzzle) cannot be undone below this many stones. */
+  undoFloor: number;
   freeUndoUsed: boolean;
   status: GameStatus;
   createdAt: number;
@@ -72,6 +74,7 @@ function createGame(passId: string | null, gameId = newGameId()): GameState {
     board: emptyBoard(),
     ply: 0,
     moves: [],
+    undoFloor: 0,
     freeUndoUsed: false,
     status: "playing",
     createdAt: now,
@@ -227,6 +230,7 @@ function parseLegacyGame(value: unknown, passId: string): GameState | null {
     board,
     ply,
     moves: parsedMoves,
+    undoFloor: 0,
     freeUndoUsed: freeUndoUsed === true,
     status,
     createdAt: Math.floor(createdAt),
@@ -261,6 +265,8 @@ export class GameRoom implements DurableObject {
           return await this.handleGameUndo(request);
         case "/free/start":
           return await this.handleFreeStart(request);
+        case "/free/puzzle":
+          return await this.handleFreePuzzle(request);
         default:
           return json({ error: "Not found" }, 404);
       }
@@ -625,13 +631,13 @@ export class GameRoom implements DurableObject {
       const game = state.game;
       if (!game || game.gameId !== gameId) return json({ error: "Game not found" }, 404);
       if (game.status !== "playing") return json({ error: "Game is already over" }, 409);
-      if (game.moves.length === 0) return json({ error: "Nothing to undo" }, 409);
+      if (game.moves.length <= game.undoFloor) return json({ error: "Nothing to undo" }, 409);
       if (!isPassRoom && game.freeUndoUsed) {
         return json({ error: "Free undo already used" }, 409);
       }
 
       const moves = game.moves.slice();
-      while (moves.length > 0) {
+      while (moves.length > game.undoFloor) {
         const last = moves.pop();
         if (last?.player === 1) break;
       }
@@ -653,7 +659,8 @@ export class GameRoom implements DurableObject {
         ply,
         passActive: isPassRoom,
         remainingGames: state.pass?.remainingGames ?? 0,
-        undoAvailable: moves.length > 0,
+        undoAvailable: moves.length > game.undoFloor,
+        undoFloor: game.undoFloor,
         freeUndoUsed: isPassRoom ? false : game.freeUndoUsed,
       });
     });
@@ -693,6 +700,72 @@ export class GameRoom implements DurableObject {
         gameId,
         board: state.game.board,
         ply: state.game.ply,
+        freeUndoUsed: false,
+      });
+    });
+  }
+
+  private async handleFreePuzzle(request: Request): Promise<Response> {
+    const body = await readJson(request);
+    if (!body) return json({ error: "Invalid JSON" }, 400);
+    const gameId = body.gameId;
+    if (typeof gameId !== "string" || !GAME_ID_PATTERN.test(gameId)) {
+      return json({ error: "Invalid gameId" }, 400);
+    }
+    if (
+      !Array.isArray(body.moves) ||
+      body.moves.length === 0 ||
+      body.moves.length > 100 ||
+      body.moves.length % 2 !== 0
+    ) {
+      return json({ error: "Invalid puzzle moves" }, 400);
+    }
+
+    const moves: SessionMove[] = [];
+    const board = emptyBoard();
+    const seen = new Set<string>();
+    let expectedPlayer: 1 | 2 = 1;
+    for (const entry of body.moves) {
+      const move = parseSessionMove(entry);
+      if (!move || move.player !== expectedPlayer) {
+        return json({ error: "Invalid puzzle move order" }, 400);
+      }
+      const key = `${move.row}:${move.col}`;
+      if (seen.has(key) || board[move.row]?.[move.col] !== 0) {
+        return json({ error: "Duplicate puzzle move" }, 400);
+      }
+      seen.add(key);
+      board[move.row]![move.col] = move.player;
+      moves.push(move);
+      expectedPlayer = expectedPlayer === 1 ? 2 : 1;
+    }
+
+    for (const move of moves) {
+      if (checkWin(board, move.row, move.col, move.player)) {
+        return json({ error: "Puzzle already contains a win" }, 400);
+      }
+    }
+
+    return await this.ctx.blockConcurrencyWhile(async () => {
+      const state = await this.load();
+      if (state.pass || state.game) return json({ error: "Puzzle room is not empty" }, 409);
+
+      const game = createGame(null, gameId);
+      game.board = board;
+      game.moves = moves;
+      game.ply = moves.reduce((count, move) => count + (move.player === 1 ? 1 : 0), 0);
+      game.undoFloor = moves.length;
+      state.game = game;
+      await this.save(state);
+      await this.ctx.storage.setAlarm(Date.now() + FREE_GAME_TTL_MS);
+
+      return json({
+        passActive: false,
+        remainingGames: 0,
+        gameId,
+        board: game.board,
+        ply: game.ply,
+        undoFloor: game.undoFloor,
         freeUndoUsed: false,
       });
     });

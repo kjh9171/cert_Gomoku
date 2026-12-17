@@ -233,6 +233,63 @@ let freeGameId = "";
   pass("malformed gameId, coordinate and stale ply rejected");
 }
 
+// 3b. Daily puzzle is a server-seeded free game -----------------------------
+{
+  const started = await jsonFetch("/api/puzzle/start", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: "{}",
+  });
+  assert.equal(started.response.status, 200);
+  assert.match(started.body.gameId, GAME_ID_PATTERN);
+  assert.match(started.body.puzzleDate, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(started.body.ply >= 4);
+  assert.equal(started.body.undoFloor, started.body.ply * 2);
+  assert.equal(
+    started.body.board.flat().filter((cell) => cell !== 0).length,
+    started.body.undoFloor,
+  );
+
+  let puzzleMove = null;
+  for (let row = 0; row < 15 && !puzzleMove; row += 1) {
+    for (let col = 0; col < 15; col += 1) {
+      if (started.body.board[row][col] === 0) {
+        puzzleMove = { row, col };
+        break;
+      }
+    }
+  }
+  assert.ok(puzzleMove);
+
+  const moved = await jsonFetch("/api/move", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({
+      gameId: started.body.gameId,
+      move: puzzleMove,
+      ply: started.body.ply,
+    }),
+  });
+  assert.equal(moved.response.status, 200);
+  assert.ok(moved.body.aiMove);
+
+  const undone = await jsonFetch("/api/game/undo", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ gameId: started.body.gameId }),
+  });
+  assert.equal(undone.response.status, 200);
+  assert.equal(undone.body.ply, started.body.ply);
+
+  const belowFloor = await jsonFetch("/api/game/undo", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ gameId: started.body.gameId }),
+  });
+  assert.equal(belowFloor.response.status, 409);
+  pass("daily puzzle: server-seeded board and undo floor");
+}
+
 // 4. PayPal: create -> capture -> pass ---------------------------------------
 let paypalOrderId = "";
 let token = "";

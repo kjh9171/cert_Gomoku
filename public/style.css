@@ -656,6 +656,164 @@ button {
   display: none !important;
 }
 
+/* Retention HUD & share card -------------------------------------------- */
+.retention-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 22px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(27, 41, 71, 0.75), rgba(22, 33, 58, 0.75));
+}
+
+.stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: rgba(2, 6, 23, 0.45);
+  font-size: 0.82rem;
+}
+
+.stat-label {
+  color: var(--muted);
+}
+
+.stat-chip strong {
+  color: var(--text);
+  font-weight: 800;
+}
+
+#tierBadge[data-tier="skilled"] {
+  color: #fbbf24;
+}
+
+#tierBadge[data-tier="master"] {
+  color: #fb923c;
+}
+
+#tierBadge[data-tier="king"] {
+  color: #fde047;
+}
+
+#streakChip.hot {
+  border-color: rgba(245, 185, 66, 0.6);
+  box-shadow: 0 0 14px rgba(245, 185, 66, 0.15);
+}
+
+#streakChip.hot strong {
+  color: #fde68a;
+}
+
+.retention-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.btn-chip {
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #0f172a;
+  color: var(--text);
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.btn-chip:hover {
+  border-color: #64748b;
+  background: #14203a;
+}
+
+.btn-chip.gold-outline {
+  border-color: rgba(245, 185, 66, 0.65);
+  background: rgba(245, 185, 66, 0.08);
+  color: #fcd34d;
+}
+
+.btn-chip.gold-outline:hover {
+  background: rgba(245, 185, 66, 0.15);
+}
+
+/* Share modal ------------------------------------------------------------ */
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(2, 6, 23, 0.78);
+  backdrop-filter: blur(4px);
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 680px;
+  padding: 20px;
+  border: 1px solid rgba(245, 185, 66, 0.45);
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.modal-head h2 {
+  font-size: 1.05rem;
+}
+
+.share-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #0b1220;
+}
+
+.modal-actions {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr 1fr;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.modal-actions .btn-gold,
+.modal-actions .btn-secondary {
+  padding: 10px;
+}
+
+@media (max-width: 640px) {
+  .retention-actions {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .retention-actions .btn-chip {
+    flex: 1;
+  }
+
+  .modal-actions {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Responsive ------------------------------------------------------------ */
 @media (max-width: 900px) {
   .stage {

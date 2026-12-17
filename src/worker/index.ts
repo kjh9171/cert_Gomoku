@@ -7,6 +7,7 @@
  * and the board is always server-authoritative.
  */
 import { signPassToken, verifyPassToken } from "./jwt";
+import { getDailyPuzzle } from "./puzzles";
 import {
   capturePayPalOrder,
   createPayPalOrder,
@@ -582,6 +583,29 @@ async function handleGameStart(
   return roomResponse(result, origin);
 }
 
+async function handlePuzzleStart(
+  _request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
+  const puzzle = getDailyPuzzle();
+  const gameId = crypto.randomUUID().replace(/-/g, "");
+  const stub = freeRoomStub(env, gameId);
+  const result = await callRoom(stub, "/free/puzzle", {
+    gameId,
+    moves: puzzle.moves,
+    puzzleDate: puzzle.date,
+  });
+  if (result.status !== 200 || !isRecord(result.data)) {
+    return roomResponse(result, origin);
+  }
+  return jsonResponse(
+    { ...result.data, puzzleDate: puzzle.date, puzzleTitle: puzzle.title },
+    result.status,
+    origin,
+  );
+}
+
 async function handleMove(
   request: Request,
   env: Env,
@@ -671,6 +695,10 @@ async function routeApi(
     case "/api/game/undo":
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
       return handleGameUndo(request, env, origin);
+
+    case "/api/puzzle/start":
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
+      return handlePuzzleStart(request, env, origin);
 
     case "/api/move":
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);

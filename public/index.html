@@ -25,6 +25,27 @@
         <div id="passBadge" class="pass-badge" role="status">일반 AI 모드</div>
       </header>
 
+      <section class="retention-bar" aria-label="연승 기록과 공유">
+        <div class="stat-chip">
+          <span class="stat-label">티어</span>
+          <strong id="tierBadge" data-tier="starter">🌱 입문자</strong>
+        </div>
+        <div id="streakChip" class="stat-chip">
+          <span class="stat-label">연승</span>
+          <strong id="streakText">0연승</strong>
+        </div>
+        <div class="stat-chip">
+          <span class="stat-label">최고</span>
+          <strong id="bestStreakText">0연승</strong>
+        </div>
+        <div class="retention-actions">
+          <button id="dailyPuzzleBtn" class="btn-chip" type="button">🧩 오늘의 퍼즐</button>
+          <button id="shareBtn" class="btn-chip gold-outline" type="button">
+            📤 도전장 공유
+          </button>
+        </div>
+      </section>
+
       <main class="stage">
         <section class="board-wrap" aria-label="오목판">
           <div class="board-frame">
@@ -146,6 +167,36 @@
         <span>GOMOKU PRO</span>
         <span>Server-side AI · Cloudflare Workers · PayPal</span>
       </footer>
+    </div>
+
+    <div
+      id="shareModal"
+      class="modal hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="shareTitle"
+    >
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="shareTitle">도전장 공유 카드</h2>
+          <button id="shareCloseBtn" class="btn-dismiss" type="button" aria-label="닫기">
+            ×
+          </button>
+        </div>
+        <canvas
+          id="shareCanvas"
+          class="share-canvas"
+          width="1200"
+          height="630"
+          aria-label="연승 기록 공유 카드 미리보기"
+        ></canvas>
+        <div class="modal-actions">
+          <button id="shareNativeBtn" class="btn-gold" type="button">📤 공유하기</button>
+          <button id="copyLinkBtn" class="btn-secondary" type="button">🔗 링크 복사</button>
+          <button id="saveCardBtn" class="btn-secondary" type="button">💾 이미지 저장</button>
+        </div>
+        <p id="shareHint" class="sub-note"></p>
+      </div>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>

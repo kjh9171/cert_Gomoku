@@ -11,6 +11,11 @@ const AI = 2;
 const TOKEN_KEY = "gomoku_pass_token";
 const TRIAL_KEY = "gomoku_free_hint_used";
 const FREE_GAME_KEY = "gomoku_free_game_id";
+const STREAK_KEY = "gomoku_streak";
+const BEST_STREAK_KEY = "gomoku_best_streak";
+const PENDING_STREAK_KEY = "gomoku_pending_streak";
+const DAILY_DONE_KEY = "gomoku_daily_done";
+const PENDING_STREAK_TTL_MS = 24 * 60 * 60 * 1000;
 const PAD = 44;
 const DIRECTIONS = [
   [0, 1],
@@ -48,6 +53,19 @@ const upsellDesc = document.getElementById("upsellDesc");
 const upsellCtaBtn = document.getElementById("upsellCtaBtn");
 const upsellDismissBtn = document.getElementById("upsellDismissBtn");
 const confirmMoveBtn = document.getElementById("confirmMoveBtn");
+const tierBadge = document.getElementById("tierBadge");
+const streakChip = document.getElementById("streakChip");
+const streakText = document.getElementById("streakText");
+const bestStreakText = document.getElementById("bestStreakText");
+const dailyPuzzleBtn = document.getElementById("dailyPuzzleBtn");
+const shareBtn = document.getElementById("shareBtn");
+const shareModal = document.getElementById("shareModal");
+const shareCanvas = document.getElementById("shareCanvas");
+const shareCloseBtn = document.getElementById("shareCloseBtn");
+const shareNativeBtn = document.getElementById("shareNativeBtn");
+const copyLinkBtn = document.getElementById("copyLinkBtn");
+const saveCardBtn = document.getElementById("saveCardBtn");
+const shareHint = document.getElementById("shareHint");
 
 if (
   !statusBanner ||
@@ -69,7 +87,20 @@ if (
   !upsellDesc ||
   !upsellCtaBtn ||
   !upsellDismissBtn ||
-  !confirmMoveBtn
+  !confirmMoveBtn ||
+  !tierBadge ||
+  !streakChip ||
+  !streakText ||
+  !bestStreakText ||
+  !dailyPuzzleBtn ||
+  !shareBtn ||
+  !shareModal ||
+  !(shareCanvas instanceof HTMLCanvasElement) ||
+  !shareCloseBtn ||
+  !shareNativeBtn ||
+  !copyLinkBtn ||
+  !saveCardBtn ||
+  !shareHint
 ) {
   throw new Error("Required UI element is missing");
 }
@@ -101,6 +132,13 @@ let isResetting = false;
 let isBootstrapping = true;
 let gameId = null;
 let ply = 0;
+let undoFloor = 0;
+let currentStreak = readStoredNumber(STREAK_KEY, 0);
+let bestStreak = readStoredNumber(BEST_STREAK_KEY, 0);
+let pendingStreak = readPendingStreak();
+let resultRecorded = false;
+let isDailyPuzzle = false;
+let dailyPuzzleDate = null;
 
 try {
   freeHintLeft = localStorage.getItem(TRIAL_KEY) === "1" ? 0 : 1;
@@ -306,8 +344,140 @@ function storeFreeGameId(id) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Retention: streak, tier and loss-aversion state
+// ---------------------------------------------------------------------------
+function readStored(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function readStoredNumber(key, fallback) {
+  const raw = readStored(key);
+  const value = raw === null ? Number.NaN : Number(raw);
+  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
+
+function writeStored(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Storage disabled: retention resets on reload.
+  }
+}
+
+function readPendingStreak() {
+  const raw = readStored(PENDING_STREAK_KEY);
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw);
+    if (
+      !value ||
+      typeof value.streak !== "number" ||
+      typeof value.lostAt !== "number" ||
+      value.streak < 2 ||
+      Date.now() - value.lostAt > PENDING_STREAK_TTL_MS
+    ) {
+      localStorage.removeItem(PENDING_STREAK_KEY);
+      return null;
+    }
+    return { streak: Math.floor(value.streak), lostAt: value.lostAt };
+  } catch {
+    return null;
+  }
+}
+
+function savePendingStreak(streak) {
+  const value = { streak, lostAt: Date.now() };
+  pendingStreak = value;
+  writeStored(PENDING_STREAK_KEY, JSON.stringify(value));
+}
+
+function clearPendingStreak() {
+  pendingStreak = null;
+  try {
+    localStorage.removeItem(PENDING_STREAK_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function getTier(streak) {
+  if (streak >= 10) return { label: "👑 오목왕", key: "king" };
+  if (streak >= 5) return { label: "🔥 고수", key: "master" };
+  if (streak >= 2) return { label: "⚡ 중수", key: "skilled" };
+  return { label: "🌱 입문자", key: "starter" };
+}
+
+function kstDateString() {
+  return new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function updateRetentionUI() {
+  const tier = getTier(currentStreak);
+  tierBadge.textContent = tier.label;
+  tierBadge.dataset.tier = tier.key;
+  streakText.textContent = `${currentStreak}연승`;
+  bestStreakText.textContent = `${bestStreak}연승`;
+  streakChip.classList.toggle("hot", currentStreak >= 2);
+  dailyPuzzleBtn.textContent =
+    readStored(DAILY_DONE_KEY) === kstDateString() ? "✓ 오늘의 퍼즐 완료" : "🧩 오늘의 퍼즐";
+}
+
+function handleGameEnd(status) {
+  if (resultRecorded) return;
+  resultRecorded = true;
+
+  if (status === "player_win") {
+    currentStreak += 1;
+    if (currentStreak > bestStreak) {
+      bestStreak = currentStreak;
+      writeStored(BEST_STREAK_KEY, String(bestStreak));
+    }
+    writeStored(STREAK_KEY, String(currentStreak));
+    clearPendingStreak();
+    if (isDailyPuzzle && dailyPuzzleDate) writeStored(DAILY_DONE_KEY, dailyPuzzleDate);
+    updateRetentionUI();
+    setStatus(`🎉 승리! ${currentStreak}연승 달성 (${getTier(currentStreak).label})`, "win");
+    return;
+  }
+
+  if (status === "ai_win") {
+    const lostStreak = currentStreak;
+    currentStreak = 0;
+    writeStored(STREAK_KEY, "0");
+    updateRetentionUI();
+    setStatus("AI가 승리했습니다. 승리 패스로 설욕해 보세요!", "lose");
+
+    if (lostStreak >= 2 && !passActive) {
+      savePendingStreak(lostStreak);
+      showUpsell(
+        `🔥 ${lostStreak}연승 기록이 끊겼습니다!`,
+        "$1.00 승리 패스를 열면 연승 기록을 복구하고 설욕전 3판을 플레이할 수 있습니다.",
+        "🔥 연승 지키기",
+      );
+    } else {
+      showUpsell(
+        "아깝습니다! 한 수 차이였습니다",
+        "$1.00 승리 패스로 AI 방어력을 낮추고 황금 수 힌트를 받아 다음 판을 가져오세요.",
+        "🏆 승리 패스",
+      );
+    }
+  }
+}
+
 /** Applies a /api/game/start response from either a pass or a free room. */
-function applyGameStart(data) {
+function applyGameStart(data, { remember = true } = {}) {
+  const sameGame = Boolean(data && typeof data.gameId === "string" && data.gameId === gameId);
+  if (!sameGame) {
+    resultRecorded = false;
+    isDailyPuzzle = false;
+    dailyPuzzleDate = null;
+  }
+
   passActive = Boolean(data && data.passActive);
   remainingGames =
     data && Number.isInteger(data.remainingGames) && data.remainingGames >= 0
@@ -317,6 +487,7 @@ function applyGameStart(data) {
   if (data && typeof data.gameId === "string" && Array.isArray(data.board)) {
     gameId = data.gameId;
     ply = Number.isInteger(data.ply) && data.ply >= 0 ? data.ply : 0;
+    undoFloor = Number.isInteger(data.undoFloor) && data.undoFloor >= 0 ? data.undoFloor : 0;
     board = data.board;
     history = [];
     hintMove = null;
@@ -327,18 +498,19 @@ function applyGameStart(data) {
     freeUndoUsed = data.freeUndoUsed === true;
     confirmMoveBtn.classList.add("hidden");
     hideUpsell();
-    storeFreeGameId(passActive ? "" : gameId);
+    if (remember) storeFreeGameId(passActive ? "" : gameId);
   } else {
     gameId = null;
     ply = 0;
-    if (passActive) storeFreeGameId("");
+    undoFloor = 0;
+    if (remember && passActive) storeFreeGameId("");
   }
   updatePassUI();
 }
 
-async function requestGame(body, useAuth = true) {
+async function requestGame(body, useAuth = true, options = {}) {
   const data = await postJson("/api/game/start", body, useAuth);
-  applyGameStart(data);
+  applyGameStart(data, options);
   return data;
 }
 
@@ -351,10 +523,11 @@ async function startFreeGame({ resume = true } = {}) {
   return requestGame(body, false);
 }
 
-function showUpsell(title, desc) {
+function showUpsell(title, desc, ctaLabel = "🏆 승리 패스") {
   if (passActive) return;
   upsellTitle.textContent = title;
   upsellDesc.textContent = desc;
+  upsellCtaBtn.textContent = ctaLabel;
   upsellToast.classList.remove("hidden");
 }
 
@@ -799,8 +972,13 @@ async function placeStone(coord) {
   } catch (error) {
     if (generation !== gameGeneration) return;
     try {
-      if (usePassSession) await requestGame({ resume: true });
-      else await startFreeGame({ resume: true });
+      if (usePassSession) {
+        await requestGame({ resume: true });
+      } else if (gameId) {
+        await requestGame({ gameId, resume: true }, false, { remember: false });
+      } else {
+        await startFreeGame({ resume: true });
+      }
     } catch {
       board[coord.row][coord.col] = EMPTY;
       const last = history[history.length - 1];
@@ -862,15 +1040,11 @@ function applyMoveResponse(data) {
     gameOver = true;
     playWinSound();
     hideUpsell();
-    setStatus("🎉 축하합니다! 당신이 승리했습니다!", "win");
+    handleGameEnd("player_win");
   } else if (data && data.status === "ai_win") {
     gameOver = true;
     playLoseSound();
-    setStatus("AI가 승리했습니다. 승리 패스로 설욕해 보세요!", "lose");
-    showUpsell(
-      "아깝습니다! 한 수 차이였습니다",
-      "$1.00 승리 패스로 AI 방어력을 낮추고 황금 수 힌트를 받아 다음 판을 가져오세요.",
-    );
+    handleGameEnd("ai_win");
   } else if (data && data.status === "draw") {
     gameOver = true;
     hideUpsell();
@@ -948,7 +1122,7 @@ canvas.addEventListener("keydown", (event) => {
 // ---------------------------------------------------------------------------
 async function undoMove() {
   if (isBootstrapping || isLocked || gameOver || gameId === null) return;
-  if (ply === 0 && history.length === 0) return;
+  if (ply * 2 <= undoFloor && history.length === 0) return;
   if (!passActive && freeUndoUsed) {
     showToast("일반 모드에서는 무르기를 1회만 사용할 수 있습니다. 승리 패스를 구매하면 무제한입니다!");
     return;
@@ -964,6 +1138,9 @@ async function undoMove() {
     const data = await postJson("/api/game/undo", { gameId }, passActive);
     if (data && Array.isArray(data.board)) board = data.board;
     if (data && Number.isInteger(data.ply) && data.ply >= 0) ply = data.ply;
+    if (data && Number.isInteger(data.undoFloor) && data.undoFloor >= 0) {
+      undoFloor = data.undoFloor;
+    }
     if (data && typeof data.freeUndoUsed === "boolean") freeUndoUsed = data.freeUndoUsed;
     else if (!passActive) freeUndoUsed = true;
     history = [];
@@ -1062,12 +1239,252 @@ async function applyPassToken(data) {
 
   try {
     await requestGame({});
+    if (pendingStreak && Date.now() - pendingStreak.lostAt <= PENDING_STREAK_TTL_MS) {
+      currentStreak = pendingStreak.streak;
+      if (currentStreak > bestStreak) {
+        bestStreak = currentStreak;
+        writeStored(BEST_STREAK_KEY, String(bestStreak));
+      }
+      writeStored(STREAK_KEY, String(currentStreak));
+      clearPendingStreak();
+      updateRetentionUI();
+      showToast(`🔥 ${currentStreak}연승 기록이 복구되었습니다!`);
+    } else if (pendingStreak) {
+      clearPendingStreak();
+    }
   } catch {
     // The first /api/move will lazily start the pass game instead.
     updatePassUI();
   }
   return true;
 }
+
+// ---------------------------------------------------------------------------
+// Daily puzzle, share card and cross-tab retention sync
+// ---------------------------------------------------------------------------
+async function startDailyPuzzle() {
+  if (isBootstrapping || isLocked || isResetting) return;
+  isLocked = true;
+  try {
+    const data = await postJson("/api/puzzle/start", {}, false);
+    applyGameStart(data, { remember: false });
+    isDailyPuzzle = true;
+    dailyPuzzleDate = typeof data.puzzleDate === "string" ? data.puzzleDate : kstDateString();
+    setStatus(`🧩 오늘의 퍼즐 · ${data.puzzleTitle ?? "중반 국면"} — 5목을 완성하세요!`);
+    drawBoard();
+  } catch (error) {
+    showToast(error instanceof Error ? error.message : "퍼즐을 불러오지 못했습니다.", true);
+  } finally {
+    isLocked = false;
+  }
+}
+
+function shareChallengeUrl() {
+  return `${window.location.origin}/?challenge=${Math.max(1, bestStreak)}`;
+}
+
+function shareChallengeText() {
+  if (bestStreak <= 0) return "GOMOKU PRO 오목 AI에 도전! 내 기록 깰 수 있어?";
+  return `GOMOKU PRO에서 ${bestStreak}연승(${getTier(bestStreak).label}) 달성! 내 기록 깰 수 있어?`;
+}
+
+function drawShareCard() {
+  const cardCtx = shareCanvas.getContext("2d");
+  if (!cardCtx) return;
+  const width = shareCanvas.width;
+  const height = shareCanvas.height;
+
+  const background = cardCtx.createLinearGradient(0, 0, width, height);
+  background.addColorStop(0, "#0b1220");
+  background.addColorStop(0.55, "#16213a");
+  background.addColorStop(1, "#221d18");
+  cardCtx.fillStyle = background;
+  cardCtx.fillRect(0, 0, width, height);
+
+  // Board motif.
+  cardCtx.save();
+  cardCtx.globalAlpha = 0.18;
+  cardCtx.strokeStyle = "#f5b942";
+  cardCtx.lineWidth = 2;
+  const step = 54;
+  const startX = width - 430;
+  const startY = 120;
+  for (let index = 0; index < 6; index += 1) {
+    cardCtx.beginPath();
+    cardCtx.moveTo(startX, startY + index * step);
+    cardCtx.lineTo(startX + step * 5, startY + index * step);
+    cardCtx.stroke();
+    cardCtx.beginPath();
+    cardCtx.moveTo(startX + index * step, startY);
+    cardCtx.lineTo(startX + index * step, startY + step * 5);
+    cardCtx.stroke();
+  }
+  const motif = [
+    [2, 2, "#05080f"],
+    [3, 3, "#f8fafc"],
+    [2, 3, "#05080f"],
+    [3, 2, "#f8fafc"],
+    [1, 2, "#05080f"],
+  ];
+  for (const [row, col, color] of motif) {
+    cardCtx.beginPath();
+    cardCtx.arc(startX + col * step, startY + row * step, 22, 0, Math.PI * 2);
+    cardCtx.fillStyle = color;
+    cardCtx.fill();
+  }
+  cardCtx.restore();
+
+  cardCtx.strokeStyle = "rgba(245, 185, 66, 0.75)";
+  cardCtx.lineWidth = 6;
+  cardCtx.strokeRect(26, 26, width - 52, height - 52);
+
+  cardCtx.textAlign = "left";
+  cardCtx.textBaseline = "alphabetic";
+  cardCtx.fillStyle = "#f5b942";
+  cardCtx.font = "800 34px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  cardCtx.fillText("GOMOKU PRO", 72, 112);
+
+  cardCtx.fillStyle = "#94a3b8";
+  cardCtx.font = "600 24px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  cardCtx.fillText("VICTORY PASS · 15×15", 72, 152);
+
+  cardCtx.fillStyle = "#f8fafc";
+  cardCtx.font = "800 110px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  cardCtx.fillText(`${bestStreak}연승`, 72, 300);
+
+  cardCtx.fillStyle = "#fde68a";
+  cardCtx.font = "800 44px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  cardCtx.fillText(getTier(bestStreak).label, 72, 372);
+
+  cardCtx.fillStyle = "#cbd5e1";
+  cardCtx.font = "600 26px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  cardCtx.fillText(`현재 ${currentStreak}연승 · 최고 ${bestStreak}연승`, 72, 430);
+
+  cardCtx.fillStyle = "#94a3b8";
+  cardCtx.font = "500 22px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  cardCtx.fillText("이 기록을 깰 수 있어?", 72, 500);
+
+  cardCtx.fillStyle = "#f5b942";
+  cardCtx.font = "700 24px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+  cardCtx.fillText(shareChallengeUrl(), 72, 552);
+}
+
+function openShareModal() {
+  drawShareCard();
+  shareHint.textContent = "";
+  shareModal.classList.remove("hidden");
+  shareCloseBtn.focus();
+}
+
+function closeShareModal() {
+  shareModal.classList.add("hidden");
+}
+
+async function copyChallengeLink() {
+  const value = `${shareChallengeText()}\n${shareChallengeUrl()}`;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+    } else {
+      const area = document.createElement("textarea");
+      area.value = value;
+      area.setAttribute("readonly", "");
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand("copy");
+      area.remove();
+    }
+    shareHint.textContent = "도전장 링크가 복사되었습니다.";
+    showToast("📤 도전장 링크가 복사되었습니다!");
+  } catch {
+    shareHint.textContent = `복사하지 못했습니다: ${shareChallengeUrl()}`;
+  }
+}
+
+async function shareChallenge() {
+  const text = shareChallengeText();
+  const url = shareChallengeUrl();
+
+  try {
+    if (navigator.share) {
+      if (navigator.canShare && shareCanvas.toBlob) {
+        const blob = await new Promise((resolve) => shareCanvas.toBlob(resolve, "image/png"));
+        if (blob) {
+          const file = new File([blob], "gomoku-challenge.png", { type: "image/png" });
+          if (navigator.canShare({ files: [file] })) {
+            await navigator.share({ title: "GOMOKU PRO 도전장", text, url, files: [file] });
+            return;
+          }
+        }
+      }
+      await navigator.share({ title: "GOMOKU PRO 도전장", text, url });
+      return;
+    }
+  } catch {
+    // Cancelled or unsupported: fall back to copying the link.
+  }
+  await copyChallengeLink();
+}
+
+function saveShareCard() {
+  const link = document.createElement("a");
+  link.download = `gomoku-${bestStreak}streak.png`;
+  link.href = shareCanvas.toDataURL("image/png");
+  link.click();
+}
+
+function checkChallengeParam() {
+  const target = Number(new URLSearchParams(window.location.search).get("challenge") || 0);
+  if (Number.isFinite(target) && target > 0) {
+    setStatus(`⚔️ 도전장 도착! 친구의 ${Math.floor(target)}연승 기록을 깨보세요!`);
+  }
+}
+
+dailyPuzzleBtn.addEventListener("click", () => {
+  if (new URLSearchParams(window.location.search).get("puzzle") === "1") {
+    void startDailyPuzzle();
+    return;
+  }
+  const puzzleUrl = `${window.location.origin}/?puzzle=1`;
+  const opened = window.open(puzzleUrl, "_blank");
+  if (opened) {
+    try {
+      opened.opener = null;
+    } catch {
+      // Cross-origin restrictions may reject this; the tab is already open.
+    }
+  } else {
+    window.location.assign(puzzleUrl);
+  }
+});
+shareBtn.addEventListener("click", openShareModal);
+shareCloseBtn.addEventListener("click", closeShareModal);
+shareModal.addEventListener("click", (event) => {
+  if (event.target === shareModal) closeShareModal();
+});
+shareNativeBtn.addEventListener("click", () => {
+  void shareChallenge();
+});
+copyLinkBtn.addEventListener("click", () => {
+  void copyChallengeLink();
+});
+saveCardBtn.addEventListener("click", saveShareCard);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !shareModal.classList.contains("hidden")) closeShareModal();
+});
+
+window.addEventListener("storage", (event) => {
+  if (event.key !== null && !event.key.startsWith("gomoku_")) return;
+  currentStreak = readStoredNumber(STREAK_KEY, 0);
+  bestStreak = readStoredNumber(BEST_STREAK_KEY, 0);
+  pendingStreak = readPendingStreak();
+  updateRetentionUI();
+});
+window.addEventListener("focus", () => {
+  currentStreak = readStoredNumber(STREAK_KEY, 0);
+  bestStreak = readStoredNumber(BEST_STREAK_KEY, 0);
+  updateRetentionUI();
+});
 
 undoBtn.addEventListener("click", undoMove);
 resetBtn.addEventListener("click", () => {
@@ -1117,6 +1534,14 @@ async function initSession() {
   const paypalOrderId = params.get("token");
   const paypalCanceled = params.get("paypal_canceled");
 
+  if (params.get("puzzle") === "1") {
+    document.title = "GOMOKU PRO — 오늘의 퍼즐";
+    isBootstrapping = false;
+    await startDailyPuzzle();
+    updateRetentionUI();
+    return;
+  }
+
   if (paypalReturn && paypalOrderId) {
     setStatus("PayPal 결제 확인 중…");
     try {
@@ -1164,10 +1589,12 @@ async function initSession() {
   }
 
   isBootstrapping = false;
+  checkChallengeParam();
   updatePassUI();
   drawBoard();
 }
 
+updateRetentionUI();
 updatePassUI();
 drawBoard();
 void initSession();
