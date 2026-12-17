@@ -69,6 +69,8 @@ export interface Env {
   ASSETS: Fetcher;
   /** Authoritative pass and game state (one Durable Object per pass or free game). */
   GAME_ROOMS: DurableObjectNamespace;
+  /** Anonymous retention profiles (streak, tier, daily puzzle completion). */
+  PLAYERS: DurableObjectNamespace;
   /** PayPal order markers plus legacy pass/session records during migration. */
   PASS_KV: KVNamespace;
   USED_EVENTS_KV: KVNamespace;

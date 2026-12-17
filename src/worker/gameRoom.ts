@@ -10,12 +10,14 @@
  * coordinate and the expected ply. They never submit a board.
  */
 import { BOARD_SIZE, checkWin, computeAiAndHint, isBoardFull } from "./gomokuEngine";
-import type { BoardState, Coordinate, GameStatus, SessionMove } from "./types";
+import type { BoardState, Coordinate, Env, GameStatus, SessionMove } from "./types";
 
 const ACTIVE_GAME_TTL_SECONDS = 60 * 60 * 6;
 const PASS_TTL_SECONDS = 60 * 60 * 24 * 7;
 const GAMES_PER_PASS = 3;
 const GAME_ID_PATTERN = /^[a-f0-9]{32}$/;
+const PLAYER_ID_PATTERN = /^[a-f0-9]{32}$/;
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const FREE_GAME_TTL_MS = ACTIVE_GAME_TTL_SECONDS * 1000;
 const STATE_KEY = "room";
 
@@ -38,6 +40,10 @@ interface GameState {
   undoFloor: number;
   freeUndoUsed: boolean;
   status: GameStatus;
+  /** Anonymous retention profile to credit when this game ends. */
+  playerId: string | null;
+  /** Set for daily puzzle games so a win marks that day complete. */
+  dailyDate: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -66,7 +72,11 @@ function isActiveGame(pass: PassState, now: number): boolean {
   return now - startedAt < ACTIVE_GAME_TTL_SECONDS;
 }
 
-function createGame(passId: string | null, gameId = newGameId()): GameState {
+function createGame(
+  passId: string | null,
+  gameId = newGameId(),
+  playerId: string | null = null,
+): GameState {
   const now = nowSeconds();
   return {
     gameId,
@@ -77,6 +87,8 @@ function createGame(passId: string | null, gameId = newGameId()): GameState {
     undoFloor: 0,
     freeUndoUsed: false,
     status: "playing",
+    playerId,
+    dailyDate: null,
     createdAt: now,
     updatedAt: now,
   };
@@ -104,6 +116,14 @@ function json(data: unknown, status = 200): Response {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parsePlayerId(value: unknown): string | null {
+  return typeof value === "string" && PLAYER_ID_PATTERN.test(value) ? value : null;
+}
+
+function parseDate(value: unknown): string | null {
+  return typeof value === "string" && DATE_PATTERN.test(value) ? value : null;
 }
 
 async function readJson(request: Request): Promise<Record<string, unknown> | null> {
@@ -233,6 +253,8 @@ function parseLegacyGame(value: unknown, passId: string): GameState | null {
     undoFloor: 0,
     freeUndoUsed: freeUndoUsed === true,
     status,
+    playerId: null,
+    dailyDate: null,
     createdAt: Math.floor(createdAt),
     updatedAt: Math.floor(updatedAt),
   };
@@ -240,9 +262,11 @@ function parseLegacyGame(value: unknown, passId: string): GameState | null {
 
 export class GameRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
+  private readonly env: Env;
 
-  constructor(ctx: DurableObjectState) {
+  constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
+    this.env = env;
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -389,6 +413,7 @@ export class GameRoom implements DurableObject {
     const passId = body.passId;
     const abandon = body.abandon === true;
     const resume = body.resume === true;
+    const playerId = parsePlayerId(body.playerId);
 
     return await this.ctx.blockConcurrencyWhile(async () => {
       const state = await this.load();
@@ -413,8 +438,10 @@ export class GameRoom implements DurableObject {
 
       if (isActiveGame(pass, now)) {
         if (!state.game || state.game.gameId !== pass.activeGameId) {
-          state.game = createGame(passId);
+          state.game = createGame(passId, undefined, playerId);
           pass.activeGameId = state.game.gameId;
+        } else if (playerId && state.game.playerId === null) {
+          state.game.playerId = playerId;
         }
         await this.save(state);
         return json({
@@ -438,7 +465,7 @@ export class GameRoom implements DurableObject {
 
       pass.remainingGames -= 1;
       pass.activeGameStartedAt = now;
-      state.game = createGame(passId);
+      state.game = createGame(passId, undefined, playerId);
       pass.activeGameId = state.game.gameId;
       await this.save(state);
       return json({
@@ -502,6 +529,7 @@ export class GameRoom implements DurableObject {
 
       const playerWinLine = checkWin(board, move.row, move.col, 1);
       if (playerWinLine) {
+        const profile = await this.recordPlayerResult(game, "player_win");
         const response = {
           status: "player_win",
           board,
@@ -513,12 +541,14 @@ export class GameRoom implements DurableObject {
           remainingGames,
           ply: nextPly,
           undoAvailable: false,
+          profile,
         };
         await this.finishGame(state, isPassRoom);
         return json(response);
       }
 
       if (isBoardFull(board)) {
+        const profile = await this.recordPlayerResult(game, "draw");
         const response = {
           status: "draw",
           board,
@@ -530,6 +560,7 @@ export class GameRoom implements DurableObject {
           remainingGames,
           ply: nextPly,
           undoAvailable: false,
+          profile,
         };
         await this.finishGame(state, isPassRoom);
         return json(response);
@@ -544,6 +575,7 @@ export class GameRoom implements DurableObject {
 
       const aiWinLine = checkWin(board, aiMove.row, aiMove.col, 2);
       if (aiWinLine) {
+        const profile = await this.recordPlayerResult(game, "ai_win");
         const response = {
           status: "ai_win",
           board,
@@ -555,6 +587,7 @@ export class GameRoom implements DurableObject {
           remainingGames,
           ply: nextPly,
           undoAvailable: false,
+          profile,
         };
         await this.finishGame(state, isPassRoom);
         return json(response);
@@ -562,6 +595,7 @@ export class GameRoom implements DurableObject {
 
       const status = isBoardFull(board) ? "draw" : "playing";
       if (status === "draw") {
+        const profile = await this.recordPlayerResult(game, "draw");
         const response = {
           status,
           board,
@@ -573,6 +607,7 @@ export class GameRoom implements DurableObject {
           remainingGames,
           ply: nextPly,
           undoAvailable: false,
+          profile,
         };
         await this.finishGame(state, isPassRoom);
         return json(response);
@@ -674,12 +709,15 @@ export class GameRoom implements DurableObject {
       return json({ error: "Invalid gameId" }, 400);
     }
     const resume = body.resume === true;
+    const playerId = parsePlayerId(body.playerId);
 
     return await this.ctx.blockConcurrencyWhile(async () => {
       const state = await this.load();
       if (state.pass) return json({ error: "Wrong room" }, 409);
 
       if (resume && state.game && state.game.gameId === gameId && state.game.status === "playing") {
+        if (playerId && state.game.playerId === null) state.game.playerId = playerId;
+        await this.save(state);
         await this.ctx.storage.setAlarm(Date.now() + FREE_GAME_TTL_MS);
         return json({
           passActive: false,
@@ -691,7 +729,7 @@ export class GameRoom implements DurableObject {
         });
       }
 
-      state.game = createGame(null, gameId);
+      state.game = createGame(null, gameId, playerId);
       await this.save(state);
       await this.ctx.storage.setAlarm(Date.now() + FREE_GAME_TTL_MS);
       return json({
@@ -709,6 +747,8 @@ export class GameRoom implements DurableObject {
     const body = await readJson(request);
     if (!body) return json({ error: "Invalid JSON" }, 400);
     const gameId = body.gameId;
+    const playerId = parsePlayerId(body.playerId);
+    const puzzleDate = parseDate(body.puzzleDate);
     if (typeof gameId !== "string" || !GAME_ID_PATTERN.test(gameId)) {
       return json({ error: "Invalid gameId" }, 400);
     }
@@ -750,11 +790,12 @@ export class GameRoom implements DurableObject {
       const state = await this.load();
       if (state.pass || state.game) return json({ error: "Puzzle room is not empty" }, 409);
 
-      const game = createGame(null, gameId);
+      const game = createGame(null, gameId, playerId);
       game.board = board;
       game.moves = moves;
       game.ply = moves.reduce((count, move) => count + (move.player === 1 ? 1 : 0), 0);
       game.undoFloor = moves.length;
+      game.dailyDate = puzzleDate;
       state.game = game;
       await this.save(state);
       await this.ctx.storage.setAlarm(Date.now() + FREE_GAME_TTL_MS);
@@ -769,6 +810,37 @@ export class GameRoom implements DurableObject {
         freeUndoUsed: false,
       });
     });
+  }
+
+  /** Credits a finished game to the anonymous player profile (best effort). */
+  private async recordPlayerResult(
+    game: GameState,
+    status: GameStatus,
+  ): Promise<unknown | null> {
+    if (!game.playerId) return null;
+    const event =
+      status === "player_win"
+        ? { type: "win", dailyDate: game.dailyDate }
+        : status === "ai_win"
+          ? { type: "loss" }
+          : { type: "draw" };
+
+    try {
+      const stub = this.env.PLAYERS.get(
+        this.env.PLAYERS.idFromName(`player:${game.playerId}`),
+      );
+      const response = await stub.fetch("https://room/record", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ playerId: game.playerId, event }),
+      });
+      if (!response.ok) return null;
+      const data = (await response.json()) as unknown;
+      return isRecord(data) && isRecord(data.profile) ? data.profile : null;
+    } catch (error) {
+      console.error("Failed to record player result", error);
+      return null;
+    }
   }
 
   private async finishGame(state: RoomState, isPassRoom: boolean): Promise<void> {

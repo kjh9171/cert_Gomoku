@@ -140,13 +140,51 @@ function pass(name) {
   pass("static index.html is served (PayPal only)");
 }
 
+// 1b. Anonymous player profile ----------------------------------------------
+let playerId = "";
+{
+  const initialized = await jsonFetch("/api/player/init", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ legacyStreak: 2, legacyBest: 5 }),
+  });
+  assert.equal(initialized.response.status, 200);
+  assert.match(initialized.body.playerId, GAME_ID_PATTERN);
+  assert.equal(initialized.body.profile.streak, 2);
+  assert.equal(initialized.body.profile.bestStreak, 5);
+  playerId = initialized.body.playerId;
+
+  const again = await jsonFetch("/api/player/init", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ playerId, legacyStreak: 99 }),
+  });
+  assert.equal(again.body.playerId, playerId);
+  assert.equal(again.body.profile.streak, 2);
+
+  const state = await jsonFetch("/api/player/state", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ playerId }),
+  });
+  assert.equal(state.body.profile.bestStreak, 5);
+
+  const restoreWithoutPass = await jsonFetch("/api/player/restore", {
+    method: "POST",
+    headers: jsonHeaders(),
+    body: JSON.stringify({ playerId }),
+  });
+  assert.equal(restoreWithoutPass.response.status, 401);
+  pass("anonymous player profile persists and restore requires a pass");
+}
+
 // 2. Free game is server-authoritative ---------------------------------------
 let freeGameId = "";
 {
   const started = await jsonFetch("/api/game/start", {
     method: "POST",
     headers: jsonHeaders(),
-    body: "{}",
+    body: JSON.stringify({ playerId }),
   });
   assert.equal(started.response.status, 200);
   assert.equal(started.body.passActive, false);
@@ -318,7 +356,11 @@ let token = "";
 let passGameId = "";
 {
   const auth = jsonHeaders({ Authorization: `Bearer ${token}` });
-  const first = await jsonFetch("/api/game/start", { method: "POST", headers: auth, body: "{}" });
+  const first = await jsonFetch("/api/game/start", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ playerId }),
+  });
   assert.equal(first.body.passActive, true);
   assert.equal(first.body.remainingGames, 2);
   assert.match(first.body.gameId, GAME_ID_PATTERN);
@@ -375,6 +417,13 @@ let passGameId = "";
   assert.equal(undone.response.status, 200);
   assert.equal(undone.body.ply, 0);
   assert.equal(undone.body.board.flat().filter((cell) => cell !== 0).length, 0);
+
+  const restored = await jsonFetch("/api/player/restore", {
+    method: "POST",
+    headers: auth,
+    body: JSON.stringify({ playerId }),
+  });
+  assert.equal(restored.response.status, 200);
   pass("pass game: DO session, golden hint, replay/board bypass rejected, undo synced");
 }
 

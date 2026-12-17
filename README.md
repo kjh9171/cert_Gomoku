@@ -5,8 +5,9 @@ Cloudflare Workers Static Assets 위에서 운영하는 서버리스 웹 앱입�
 
 - **Frontend:** Vanilla HTML/CSS/JS, Canvas 2D, Web Audio API (외부 이미지/오디오 에셋 없음)
 - **Backend:** Cloudflare Workers + TypeScript (표준 `fetch` 핸들러)
-- **State:** Cloudflare Durable Objects (`GAME_ROOMS`)가 게임/패스 상태의 단일 권위.
-  KV(`PASS_KV`, `USED_EVENTS_KV`)는 PayPal 주문 마커, Webhook 멱등성, 레거시 마이그레이션에만 사용.
+- **State:** Cloudflare Durable Objects가 게임/패스/플레이어 상태의 단일 권위
+  (`GAME_ROOMS`, `PLAYERS`). KV(`PASS_KV`, `USED_EVENTS_KV`)는 PayPal 주문 마커,
+  Webhook 멱등성, 레거시 마이그레이션에만 사용.
 - **Payments:** PayPal Orders v2 ($1.00), 서명 검증 Webhook
 - **Auth:** Web Crypto HMAC-SHA256 JWT (Victory Pass 토큰)
 
@@ -27,6 +28,7 @@ Cloudflare Workers Static Assets 위에서 운영하는 서버리스 웹 앱입�
 │       ├── gomokuEngine.ts  # 5목 판정, 보드 검증, 일반/핸디캡 AI, 황금 수 계산
 │       ├── puzzles.ts       # 데일리 퍼즐 카탈로그와 날짜 기반 회전/대칭 변형
 │       ├── gameRoom.ts      # Durable Object: 패스/무료 게임 상태, 착수·무르기 직렬화
+│       ├── playerRoom.ts    # Durable Object: 익명 플레이어 연승/티어/데일리 완료 프로필
 │       └── index.ts         # API 라우터, DO 라우팅, CORS, PayPal Webhook, 레거시 KV 마이그레이션
 ├── public/
 │   ├── index.html
@@ -71,8 +73,8 @@ npx wrangler deploy --dry-run   # 번들/바인딩/에셋 검증
 
 ### Durable Object
 
-`GAME_ROOMS` 바인딩과 `GameRoom` 클래스는 `wrangler.toml`에 선언되어 있습니다.
-`wrangler deploy` 시 `[[migrations]] tag = "v1"`로 Durable Object 네임스페이스가 생성되며,
+`GAME_ROOMS`(`GameRoom`)와 `PLAYERS`(`PlayerRoom`) 바인딩은 `wrangler.toml`에 선언되어 있습니다.
+`wrangler deploy` 시 `[[migrations]]`의 `v1`/`v2` 태그로 Durable Object 네임스페이스가 생성되며,
 별도 수동 설정은 필요 없습니다. 로컬 개발은 `wrangler dev`의 로컬 DO 저장소를 사용합니다.
 
 ### KV 네임스페이스
@@ -177,6 +179,9 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 | POST | `/api/game/start` | Bearer JWT (선택) | DO 게임 세션 시작/재개. `{ "resume": true }`는 소비 없이 재개, `{ "abandon": true }`는 현재 패스 판 포기 |
 | POST | `/api/game/undo` | Bearer JWT (선택) | DO 세션 무르기. 무료는 1회, 패스는 무제한 |
 | POST | `/api/puzzle/start` | — | 오늘의 퍼즐 시드 게임 생성. `{ gameId, board, ply, undoFloor, puzzleDate, puzzleTitle }` |
+| POST | `/api/player/init` | — | 익명 플레이어 생성/복구. `{ playerId?, legacyStreak?, legacyBest? }` → `{ playerId, profile }` |
+| POST | `/api/player/state` | — | `{ playerId }` 프로필(연승·최고·데일리 완료·복구 대기) 조회 |
+| POST | `/api/player/restore` | Bearer JWT | 패스 보유 시 24시간 내 끊긴 연승 복구 |
 | POST | `/api/move` | Bearer JWT (선택) | `gameId` 서버 보드에 1수 적용 → AI 응수 → 승리 판정 → (패스 시) 황금 수 |
 
 모든 모드가 동일한 세션 프로토콜을 사용합니다. 무료 게임은 토큰 없이, 패스 게임은
@@ -261,13 +266,15 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 
 ### 리텐션·수익화 UX
 
-- **연승/티어:** 연승 수에 따라 `입문자 → 중수 → 고수 → 오목왕` 배지가 바뀌고, 최고 기록은 브라우저에 저장됩니다.
+- **연승/티어:** 연승 수에 따라 `입문자 → 중수 → 고수 → 오목왕` 배지가 바뀝니다. 프로필은
+  `PlayerRoom` Durable Object에 저장되고, 브라우저에는 익명 `playerId`만 보관됩니다.
+  게임 결과는 `GameRoom`이 서버에서 기록하므로 클라이언트가 승리를 위조할 수 없습니다.
 - **데일리 퍼즐:** KST 날짜로 고정된 시드 국면을 `?puzzle=1` 탭에서 플레이합니다. 서버가 보드를 생성하고
-  `undoFloor` 이하로는 무르기를 허용하지 않습니다.
+  `undoFloor` 이하로는 무르기를 허용하지 않습니다. 승리하면 그날의 완료가 서버 프로필에 기록됩니다.
 - **공유 카드:** Canvas로 연승 카드를 생성하고 Web Share API → 클립보드 순으로 공유합니다.
   URL의 `?challenge=N`으로 친구에게 도전장을 보냅니다.
-- **연승 보호 업셀:** 2연승 이상에서 패배하면 24시간 유효한 연승 복구 제안이 저장되고,
-  승리 패스를 구매하면 연승이 복구됩니다.
+- **연승 보호 업셀:** 2연승 이상에서 패배하면 서버에 24시간 유효한 복구 대기 기록이 남고,
+  승리 패스를 구매하면 `/api/player/restore`가 연승을 복구합니다.
 
 ---
 
@@ -293,8 +300,9 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
    않습니다. 정기 과금을 원하면 Subscriptions API와 패스 갱신 정책을 별도로 구현해야 합니다.
 7. **Durable Object 비용/지연:** 모든 수와 패스 상태 변경이 DO를 거치므로 KV 단독 구성보다
    지연과 비용이 높습니다. 트래픽이 커지면 DO 요청 수·duration·storage 요금을 모니터링하세요.
-8. **연승/티어는 익명 로컬 표시:** `localStorage` 기반이라 사용자가 값을 수정할 수 있습니다. 현재는
-   보상이나 랭킹에 연결되지 않지만, 유료 보상과 연동하려면 계정·서버 프로필이 필요합니다.
+8. **익명 플레이어 ID:** 연승/티어는 서버에 저장되지만, 계정이 아니라 브라우저 `localStorage`의
+   128-bit ID로 식별됩니다. 기기를 바꾸면 이어지지 않으므로, 크로스 디바이스를 원하면 로그인 또는
+   복구 코드 기반 계정 연결을 추가해야 합니다.
 
 ---
 
@@ -303,8 +311,9 @@ Workers Builds에서 배포한다면 Worker 이름은 CI가 기대하는 `cert-g
 | 검증 | 결과 |
 | --- | --- |
 | `tsc --noEmit` | ✅ 0 errors |
-| 단위 테스트 (`npm test`) | ✅ 14/14 pass |
-| E2E (`scripts/integration-test.mjs`, `wrangler dev` + PayPal mock) | ✅ 10/10 pass |
+| 단위 테스트 (`npm test`) | ✅ 18/18 pass |
+| E2E (`scripts/integration-test.mjs`, `wrangler dev` + PayPal mock) | ✅ 11/11 pass |
+| 플레이어 프로필 | ✅ `player/init`·`state`·`restore`(패스 필요), 레거시 연승 이관 |
 | 무료 게임 세션 | ✅ 서버 보드, 재전송 409, 무르기 1회, 세션 재개 |
 | 패스 게임 세션 | ✅ DO 보드, 황금 수 반환, 보드 주입 400, 무제한 무르기 |
 | 패스 차감 | `abandon` 시 다음 1판 차감, 재개 시 추가 차감 없음 |

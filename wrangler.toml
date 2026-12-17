@@ -23,9 +23,17 @@ PAYPAL_WEBHOOK_ID = "18J19206H5902554V"
 name = "GAME_ROOMS"
 class_name = "GameRoom"
 
+[[durable_objects.bindings]]
+name = "PLAYERS"
+class_name = "PlayerRoom"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["GameRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["PlayerRoom"]
 
 # PayPal order markers and legacy pass records. Run:
 #   npx wrangler login && node scripts/setup-kv.mjs

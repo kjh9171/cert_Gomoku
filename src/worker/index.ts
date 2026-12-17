@@ -28,6 +28,7 @@ import type {
 } from "./types";
 
 export { GameRoom } from "./gameRoom";
+export { PlayerRoom } from "./playerRoom";
 
 const EVENT_TTL_SECONDS = 60 * 60 * 24 * 7;
 const MAX_JSON_BYTES = 64 * 1024;
@@ -36,6 +37,7 @@ const PAYPAL_ORDER_ID_PATTERN = /^[A-Z0-9]{8,40}$/i;
 const PAYPAL_ORDER_PREFIX = "pp_order:";
 const PAYPAL_ORDER_TTL_SECONDS = 60 * 60 * 2;
 const GAME_ID_PATTERN = /^[a-f0-9]{32}$/;
+const PLAYER_ID_PATTERN = /^[a-f0-9]{32}$/;
 
 interface CorsResult {
   origin: string | null;
@@ -226,6 +228,10 @@ function passRoomStub(env: Env, passId: string): DurableObjectStub {
 
 function freeRoomStub(env: Env, gameId: string): DurableObjectStub {
   return env.GAME_ROOMS.get(env.GAME_ROOMS.idFromName(`free:${gameId}`));
+}
+
+function playerRoomStub(env: Env, playerId: string): DurableObjectStub {
+  return env.PLAYERS.get(env.PLAYERS.idFromName(`player:${playerId}`));
 }
 
 async function callRoom(
@@ -563,11 +569,17 @@ async function handleGameStart(
   const payload = await readOptionalJsonBody(request);
   const abandon = isRecord(payload) && payload.abandon === true;
   const resume = isRecord(payload) && payload.resume === true;
+  const playerId =
+    isRecord(payload) &&
+    typeof payload.playerId === "string" &&
+    PLAYER_ID_PATTERN.test(payload.playerId)
+      ? payload.playerId
+      : null;
   const passId = await resolvePassId(request, env);
 
   if (passId) {
     const stub = await getPassRoom(passId, env);
-    const result = await callRoom(stub, "/pass/start", { passId, abandon, resume });
+    const result = await callRoom(stub, "/pass/start", { passId, abandon, resume, playerId });
     return roomResponse(result, origin);
   }
 
@@ -579,15 +591,23 @@ async function handleGameStart(
   const result = await callRoom(stub, "/free/start", {
     gameId: requestedGameId,
     resume,
+    playerId,
   });
   return roomResponse(result, origin);
 }
 
 async function handlePuzzleStart(
-  _request: Request,
+  request: Request,
   env: Env,
   origin: string | null,
 ): Promise<Response> {
+  const payload = await readOptionalJsonBody(request);
+  const playerId =
+    isRecord(payload) &&
+    typeof payload.playerId === "string" &&
+    PLAYER_ID_PATTERN.test(payload.playerId)
+      ? payload.playerId
+      : null;
   const puzzle = getDailyPuzzle();
   const gameId = crypto.randomUUID().replace(/-/g, "");
   const stub = freeRoomStub(env, gameId);
@@ -595,6 +615,7 @@ async function handlePuzzleStart(
     gameId,
     moves: puzzle.moves,
     puzzleDate: puzzle.date,
+    playerId,
   });
   if (result.status !== 200 || !isRecord(result.data)) {
     return roomResponse(result, origin);
@@ -661,6 +682,79 @@ async function handleGameUndo(
   return roomResponse(result, origin);
 }
 
+async function handlePlayerInit(
+  request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
+  const payload = await readOptionalJsonBody(request);
+  const playerId =
+    isRecord(payload) &&
+    typeof payload.playerId === "string" &&
+    PLAYER_ID_PATTERN.test(payload.playerId)
+      ? payload.playerId
+      : crypto.randomUUID().replace(/-/g, "");
+  const legacyStreak =
+    isRecord(payload) && typeof payload.legacyStreak === "number" ? payload.legacyStreak : 0;
+  const legacyBest =
+    isRecord(payload) && typeof payload.legacyBest === "number" ? payload.legacyBest : 0;
+
+  const stub = playerRoomStub(env, playerId);
+  const result = await callRoom(stub, "/init", { playerId, legacyStreak, legacyBest });
+  if (result.status !== 200 || !isRecord(result.data)) {
+    return roomResponse(result, origin);
+  }
+  return jsonResponse({ playerId, profile: result.data.profile }, 200, origin);
+}
+
+async function handlePlayerState(
+  request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
+  const payload = await readJsonBody(request);
+  if (
+    !isRecord(payload) ||
+    typeof payload.playerId !== "string" ||
+    !PLAYER_ID_PATTERN.test(payload.playerId)
+  ) {
+    return errorResponse("Invalid playerId", 400, origin);
+  }
+  const stub = playerRoomStub(env, payload.playerId);
+  const result = await callRoom(stub, "/state", { playerId: payload.playerId });
+  if (result.status !== 200 || !isRecord(result.data)) {
+    return roomResponse(result, origin);
+  }
+  return jsonResponse({ profile: result.data.profile }, 200, origin);
+}
+
+async function handlePlayerRestore(
+  request: Request,
+  env: Env,
+  origin: string | null,
+): Promise<Response> {
+  const passId = await resolvePassId(request, env);
+  if (!passId) return errorResponse("Victory Pass required", 401, origin);
+
+  const payload = await readJsonBody(request);
+  if (
+    !isRecord(payload) ||
+    typeof payload.playerId !== "string" ||
+    !PLAYER_ID_PATTERN.test(payload.playerId)
+  ) {
+    return errorResponse("Invalid playerId", 400, origin);
+  }
+  const stub = playerRoomStub(env, payload.playerId);
+  const result = await callRoom(stub, "/restore", {
+    playerId: payload.playerId,
+    passActive: true,
+  });
+  if (result.status !== 200 || !isRecord(result.data)) {
+    return roomResponse(result, origin);
+  }
+  return jsonResponse({ profile: result.data.profile }, 200, origin);
+}
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -699,6 +793,18 @@ async function routeApi(
     case "/api/puzzle/start":
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
       return handlePuzzleStart(request, env, origin);
+
+    case "/api/player/init":
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
+      return handlePlayerInit(request, env, origin);
+
+    case "/api/player/state":
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
+      return handlePlayerState(request, env, origin);
+
+    case "/api/player/restore":
+      if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);
+      return handlePlayerRestore(request, env, origin);
 
     case "/api/move":
       if (request.method !== "POST") return methodNotAllowed("POST, OPTIONS", origin);

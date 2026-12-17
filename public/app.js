@@ -15,6 +15,7 @@ const STREAK_KEY = "gomoku_streak";
 const BEST_STREAK_KEY = "gomoku_best_streak";
 const PENDING_STREAK_KEY = "gomoku_pending_streak";
 const DAILY_DONE_KEY = "gomoku_daily_done";
+const PLAYER_ID_KEY = "gomoku_player_id";
 const PENDING_STREAK_TTL_MS = 24 * 60 * 60 * 1000;
 const PAD = 44;
 const DIRECTIONS = [
@@ -133,9 +134,11 @@ let isBootstrapping = true;
 let gameId = null;
 let ply = 0;
 let undoFloor = 0;
+let playerId = readStored(PLAYER_ID_KEY) ?? "";
 let currentStreak = readStoredNumber(STREAK_KEY, 0);
 let bestStreak = readStoredNumber(BEST_STREAK_KEY, 0);
 let pendingStreak = readPendingStreak();
+let dailyDone = readStored(DAILY_DONE_KEY);
 let resultRecorded = false;
 let isDailyPuzzle = false;
 let dailyPuzzleDate = null;
@@ -424,38 +427,101 @@ function updateRetentionUI() {
   bestStreakText.textContent = `${bestStreak}연승`;
   streakChip.classList.toggle("hot", currentStreak >= 2);
   dailyPuzzleBtn.textContent =
-    readStored(DAILY_DONE_KEY) === kstDateString() ? "✓ 오늘의 퍼즐 완료" : "🧩 오늘의 퍼즐";
+    dailyDone === kstDateString() ? "✓ 오늘의 퍼즐 완료" : "🧩 오늘의 퍼즐";
 }
 
-function handleGameEnd(status) {
+function applyPlayerProfile(profile) {
+  if (!profile || typeof profile !== "object") return;
+  if (typeof profile.streak === "number" && profile.streak >= 0) {
+    currentStreak = Math.floor(profile.streak);
+  }
+  if (typeof profile.bestStreak === "number" && profile.bestStreak >= 0) {
+    bestStreak = Math.floor(profile.bestStreak);
+  }
+  dailyDone = typeof profile.dailyDone === "string" ? profile.dailyDone : null;
+  pendingStreak =
+    typeof profile.pendingStreak === "number"
+      ? { streak: profile.pendingStreak, lostAt: Date.now() }
+      : null;
+
+  writeStored(STREAK_KEY, String(currentStreak));
+  writeStored(BEST_STREAK_KEY, String(bestStreak));
+  if (dailyDone) {
+    writeStored(DAILY_DONE_KEY, dailyDone);
+  } else {
+    try {
+      localStorage.removeItem(DAILY_DONE_KEY);
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+  updateRetentionUI();
+}
+
+async function initPlayer() {
+  const storedId = readStored(PLAYER_ID_KEY) ?? "";
+  const legacyStreak = readStoredNumber(STREAK_KEY, 0);
+  const legacyBest = readStoredNumber(BEST_STREAK_KEY, 0);
+  const payload = { legacyStreak, legacyBest };
+  if (storedId) payload.playerId = storedId;
+
+  try {
+    const data = await postJson("/api/player/init", payload, false);
+    if (data && typeof data.playerId === "string") {
+      playerId = data.playerId;
+      writeStored(PLAYER_ID_KEY, playerId);
+    }
+    if (data && data.profile) applyPlayerProfile(data.profile);
+  } catch {
+    // Offline: keep the cached HUD.
+  }
+}
+
+async function refreshPlayerProfile() {
+  if (!playerId) return;
+  try {
+    const data = await postJson("/api/player/state", { playerId }, false);
+    if (data && data.profile) applyPlayerProfile(data.profile);
+  } catch {
+    // Keep the cached HUD.
+  }
+}
+
+function handleGameEnd(status, profile = null) {
   if (resultRecorded) return;
   resultRecorded = true;
+  const previousStreak = currentStreak;
+
+  if (profile) {
+    applyPlayerProfile(profile);
+  } else if (status === "player_win") {
+    currentStreak += 1;
+    bestStreak = Math.max(bestStreak, currentStreak);
+    writeStored(STREAK_KEY, String(currentStreak));
+    writeStored(BEST_STREAK_KEY, String(bestStreak));
+    if (isDailyPuzzle && dailyPuzzleDate) {
+      dailyDone = dailyPuzzleDate;
+      writeStored(DAILY_DONE_KEY, dailyDone);
+    }
+    updateRetentionUI();
+  } else if (status === "ai_win") {
+    const lost = currentStreak;
+    currentStreak = 0;
+    writeStored(STREAK_KEY, "0");
+    if (lost >= 2) savePendingStreak(lost);
+    updateRetentionUI();
+  }
 
   if (status === "player_win") {
-    currentStreak += 1;
-    if (currentStreak > bestStreak) {
-      bestStreak = currentStreak;
-      writeStored(BEST_STREAK_KEY, String(bestStreak));
-    }
-    writeStored(STREAK_KEY, String(currentStreak));
-    clearPendingStreak();
-    if (isDailyPuzzle && dailyPuzzleDate) writeStored(DAILY_DONE_KEY, dailyPuzzleDate);
-    updateRetentionUI();
     setStatus(`🎉 승리! ${currentStreak}연승 달성 (${getTier(currentStreak).label})`, "win");
     return;
   }
 
   if (status === "ai_win") {
-    const lostStreak = currentStreak;
-    currentStreak = 0;
-    writeStored(STREAK_KEY, "0");
-    updateRetentionUI();
     setStatus("AI가 승리했습니다. 승리 패스로 설욕해 보세요!", "lose");
-
-    if (lostStreak >= 2 && !passActive) {
-      savePendingStreak(lostStreak);
+    if (previousStreak >= 2 && !passActive) {
       showUpsell(
-        `🔥 ${lostStreak}연승 기록이 끊겼습니다!`,
+        `🔥 ${previousStreak}연승 기록이 끊겼습니다!`,
         "$1.00 승리 패스를 열면 연승 기록을 복구하고 설욕전 3판을 플레이할 수 있습니다.",
         "🔥 연승 지키기",
       );
@@ -509,7 +575,9 @@ function applyGameStart(data, { remember = true } = {}) {
 }
 
 async function requestGame(body, useAuth = true, options = {}) {
-  const data = await postJson("/api/game/start", body, useAuth);
+  const payload = { ...body };
+  if (playerId) payload.playerId = playerId;
+  const data = await postJson("/api/game/start", payload, useAuth);
   applyGameStart(data, options);
   return data;
 }
@@ -1040,15 +1108,16 @@ function applyMoveResponse(data) {
     gameOver = true;
     playWinSound();
     hideUpsell();
-    handleGameEnd("player_win");
+    handleGameEnd("player_win", (data && data.profile) || null);
   } else if (data && data.status === "ai_win") {
     gameOver = true;
     playLoseSound();
-    handleGameEnd("ai_win");
+    handleGameEnd("ai_win", (data && data.profile) || null);
   } else if (data && data.status === "draw") {
     gameOver = true;
     hideUpsell();
     setStatus("무승부입니다!", "draw");
+    handleGameEnd("draw", (data && data.profile) || null);
   } else {
     setStatus("흑돌(당신) 차례입니다");
     maybeShowThreatUpsell();
@@ -1239,18 +1308,27 @@ async function applyPassToken(data) {
 
   try {
     await requestGame({});
-    if (pendingStreak && Date.now() - pendingStreak.lostAt <= PENDING_STREAK_TTL_MS) {
-      currentStreak = pendingStreak.streak;
-      if (currentStreak > bestStreak) {
-        bestStreak = currentStreak;
-        writeStored(BEST_STREAK_KEY, String(bestStreak));
+    if (playerId) {
+      const hadPending = pendingStreak !== null;
+      try {
+        const restored = await postJson("/api/player/restore", { playerId });
+        if (restored && restored.profile) {
+          applyPlayerProfile(restored.profile);
+          if (hadPending && restored.profile.pendingStreak === null && currentStreak > 0) {
+            showToast(`🔥 ${currentStreak}연승 기록이 복구되었습니다!`);
+          }
+        }
+      } catch {
+        // Fallback to the locally cached pending streak.
+        if (pendingStreak && Date.now() - pendingStreak.lostAt <= PENDING_STREAK_TTL_MS) {
+          currentStreak = pendingStreak.streak;
+          bestStreak = Math.max(bestStreak, currentStreak);
+          writeStored(STREAK_KEY, String(currentStreak));
+          writeStored(BEST_STREAK_KEY, String(bestStreak));
+          clearPendingStreak();
+          updateRetentionUI();
+        }
       }
-      writeStored(STREAK_KEY, String(currentStreak));
-      clearPendingStreak();
-      updateRetentionUI();
-      showToast(`🔥 ${currentStreak}연승 기록이 복구되었습니다!`);
-    } else if (pendingStreak) {
-      clearPendingStreak();
     }
   } catch {
     // The first /api/move will lazily start the pass game instead.
@@ -1266,7 +1344,7 @@ async function startDailyPuzzle() {
   if (isBootstrapping || isLocked || isResetting) return;
   isLocked = true;
   try {
-    const data = await postJson("/api/puzzle/start", {}, false);
+    const data = await postJson("/api/puzzle/start", playerId ? { playerId } : {}, false);
     applyGameStart(data, { remember: false });
     isDailyPuzzle = true;
     dailyPuzzleDate = typeof data.puzzleDate === "string" ? data.puzzleDate : kstDateString();
@@ -1478,12 +1556,15 @@ window.addEventListener("storage", (event) => {
   currentStreak = readStoredNumber(STREAK_KEY, 0);
   bestStreak = readStoredNumber(BEST_STREAK_KEY, 0);
   pendingStreak = readPendingStreak();
+  dailyDone = readStored(DAILY_DONE_KEY);
   updateRetentionUI();
 });
 window.addEventListener("focus", () => {
   currentStreak = readStoredNumber(STREAK_KEY, 0);
   bestStreak = readStoredNumber(BEST_STREAK_KEY, 0);
+  dailyDone = readStored(DAILY_DONE_KEY);
   updateRetentionUI();
+  void refreshPlayerProfile();
 });
 
 undoBtn.addEventListener("click", undoMove);
@@ -1533,6 +1614,8 @@ async function initSession() {
   const paypalReturn = params.get("paypal_return");
   const paypalOrderId = params.get("token");
   const paypalCanceled = params.get("paypal_canceled");
+
+  await initPlayer();
 
   if (params.get("puzzle") === "1") {
     document.title = "GOMOKU PRO — 오늘의 퍼즐";
